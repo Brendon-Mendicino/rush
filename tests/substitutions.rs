@@ -32,8 +32,8 @@ fn trailing_newlines_are_removed() {
 fn runs_a_whole_list() {
     let output = run_shell("echo $(echo a; false || echo b | tr b c)\n");
 
-    // The output keeps its inner newline: there is no field splitting yet.
-    assert_eq!(stdout(&output), "a\nc\n");
+    // Unquoted, the output is split: the inner newline separates two fields.
+    assert_eq!(stdout(&output), "a c\n");
 }
 
 #[test]

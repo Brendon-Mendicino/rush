@@ -12,6 +12,7 @@ use crate::{
 mod builtin;
 mod cmd_runner;
 mod executor;
+mod expansion;
 mod invocation;
 mod job;
 mod nix;

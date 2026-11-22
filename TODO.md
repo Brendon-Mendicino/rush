@@ -66,7 +66,9 @@ Reference implementation: `~/projects/testsh/src`. Tick items as they land.
 - [ ] `\}` inside `"${x:-...}"` keeps its backslash (`DqText` escapes); bash drops it
 - [ ] The syntax error of a bad `${...}` says only "syntax error": with the parser error type (see the REPL multi-line item) it should say "bad substitution" like dash
 - [ ] Pattern matching (`pattern.rs`): collating symbols `[.x.]`, equivalence classes `[=x=]`, and the pathname expansion rules (leading `.`, `/`)
-- [ ] Field splitting of unquoted expansions by `IFS` (inside a parameter, a `$(...)`), pathname expansion (`*`, `?`, `[`), tilde expansion, arithmetic `$(( ))`
+- [x] Field splitting of unquoted expansions by `IFS` (§2.6.5; `src/expansion/`: `Ifs`, `ExpandedWord::into_fields`), not in assignments nor redirection targets (like dash)
+- [ ] Pathname expansion (`*`, `?`, `[`; between field splitting and quote removal, `expansion/fields.rs`), tilde expansion, arithmetic `$(( ))`
+- [ ] `export`/`readonly` operands `name=$y` are field split like any argument (POSIX Issue 7); dash and bash don't split them (declaration utilities, Issue 8)
 - [ ] `set -u`: an unset parameter is an error (the options are only state, see BUILTINS.md 0.9); `push_value` can return an `ExpansionError` for it
 
 ## 9. Builtins (`builtin.cpp`)
@@ -106,7 +108,7 @@ The detailed plan and the per-built-in checklist are in `BUILTINS.md`; this sect
 - [x] `for` parsed (`ForClause`: `for_clause`, `name` (rule 5), `in`, `wordlist`, `sequential_sep`, `do_group`), printed back by `Display`
 - [x] `while`/`until` parsed (`WhileClause`/`UntilClause { condition, body }`, the body from `do_group`), printed back by `Display`
 - [x] `case` parsed (`CaseClause { word, items }`, `CaseItem { patterns, body }`; rule 4 in `case_item_ns`, only without `(`), printed back by `Display`
-- [ ] Running `case` (`compound_body` only says "not implemented yet"): expand the word (no field splitting), match each pattern in order with `pattern::Pattern` (quoted characters match themselves, `Executor::expand_pattern`), run the body of the first match; the status is the body's, 0 when nothing matched or the body is empty
+- [ ] Running `case` (`compound_body` only says "not implemented yet"): expand the word (no field splitting: `expand_text`), match each pattern in order with `pattern::Pattern` (quoted characters match themselves, `Executor::expand_pattern`), run the body of the first match; the status is the body's, 0 when nothing matched or the body is empty
 - [x] Running `for` (`Executor::for_clause`), with `break`/`continue` (`ExecStatus::Jump(LoopControl)`, `Executor::jump`, `LoopGuard` for `loop_depth`); Ctrl-C stops the loop and, like in dash and bash, a sequential list
 - [x] Running `while`/`until` (`Executor::while_clause`/`until_clause` → `condition_loop`): the body runs while the condition succeeds (fails for `until`), the status is the body's last one, 0 when it never ran; `loop_step` (shared with `for_clause`) takes a `break`/`continue` after the body or in the condition (the loop is entered before it; `continue` there runs the condition again), Ctrl-C stops the loop. A `break` in the condition gives 0 like bash (dash keeps the last body status)
 - [ ] Ctrl-Z in a loop: today only the command stops and the loop goes on (bash leaves the loop)

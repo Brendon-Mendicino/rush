@@ -369,7 +369,7 @@ Legend: `[x]` already works · `[ ]` to do. Spec page in brackets.
 #### `read [-r] var...`
 - [ ] read one logical line from fd 0 **without over-reading** (byte by byte, or through the shared REPL reader when stdin is the script)
 - [ ] without `-r`: `\<newline>` continues the line (prompt `> `/PS2 when interactive on a tty), and `\c` keeps `c` literally
-- [ ] split on IFS (default `<space><tab><newline>`; IFS whitespace vs non-whitespace delimiters); the last var gets the rest with trailing IFS whitespace removed; extra vars are set to empty
+- [ ] split on IFS with `expansion::Ifs` (`ShellEnv::ifs()`, its `delimiter`: white space vs other delimiters; default `<space><tab><newline>`); the last var gets the rest with trailing IFS whitespace removed; extra vars are set to empty
 - [ ] invalid var name → error
 - [ ] assigning to a readonly variable → error
 - [ ] EOF before a newline → still assign what was read, then status >0

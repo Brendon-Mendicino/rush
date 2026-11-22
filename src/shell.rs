@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::{
+    expansion::Ifs,
     nix::{self, Pid, SigHandler, Signal},
     syntax::{Parameter, Special},
 };
@@ -388,13 +389,9 @@ impl ShellEnv {
             .filter_map(|(name, var)| Some((name, var.value.as_str()?)))
     }
 
-    /// What joins the parameters in `$*`: the first character of `IFS`, a
-    /// space when it is unset, nothing when it is empty (§2.5.2).
-    pub fn ifs_separator(&self) -> String {
-        match self.get("IFS") {
-            None => " ".to_string(),
-            Some(ifs) => ifs.chars().next().map(String::from).unwrap_or_default(),
-        }
+    /// `IFS`, for field splitting and `$*` (§2.5.3).
+    pub fn ifs(&self) -> Ifs {
+        Ifs::new(self.get("IFS"))
     }
 
     /// The variable, created unset and without attributes when missing. The
@@ -492,7 +489,7 @@ impl Shell {
     fn init_variables(&mut self) {
         // The environment's IFS is ignored, like bash and dash do (and POSIX
         // Issue 8): a script can't be fooled into splitting differently.
-        let _ = self.env.assign("IFS", " \t\n");
+        let _ = self.env.assign("IFS", Ifs::DEFAULT);
         let _ = self.env.assign("PPID", Pid::parent().as_raw().to_string());
         let _ = self.env.assign("OPTIND", "1");
 
@@ -516,7 +513,7 @@ impl Shell {
             Parameter::Special(special) => match special {
                 Special::At => (!positional.is_empty()).then(|| positional.join(" ")),
                 Special::Star => {
-                    (!positional.is_empty()).then(|| positional.join(&self.env.ifs_separator()))
+                    (!positional.is_empty()).then(|| positional.join(&self.env.ifs().separator()))
                 }
                 Special::Hash => Some(positional.len().to_string()),
                 Special::Question => Some(self.last_status.to_string()),

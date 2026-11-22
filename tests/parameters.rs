@@ -102,8 +102,8 @@ fn unquoted_at_and_star_give_a_field_per_parameter() {
          X=$@; printf '[%s]' \"$X\"; echo\n",
     );
 
-    // Empty parameters are dropped; no IFS splitting inside a parameter yet.
-    assert_eq!(stdout(&output), "[a][b c]\n[a][b c]\n[a  b c]\n");
+    // Empty parameters are dropped, each one is split further by IFS.
+    assert_eq!(stdout(&output), "[a][b][c]\n[a][b][c]\n[a  b c]\n");
 }
 
 #[test]

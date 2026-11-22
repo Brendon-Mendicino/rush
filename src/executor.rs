@@ -1,5 +1,6 @@
 use crate::{
     builtin::{self, Builtin, BuiltinDef, Kind, Status},
+    expansion::{ExpandedWord, Ifs},
     invocation::{Invocation, Source},
     job::{Job, JobBuilder, JobExit, JobTable},
     nix::{self, ForkResult, Pid, SigHandler, Signal, close, dup2_raw},
@@ -276,18 +277,6 @@ enum Input {
     Stdin,
     /// A script, read whole when the shell starts; nothing for `-c`.
     Lines(std::vec::IntoIter<String>),
-}
-
-/// The fields a word expands to (§2.6), built part by part.
-///
-/// TODO: review how the fields are represented
-#[derive(Debug, Default)]
-struct Fields {
-    done: Vec<String>,
-    current: String,
-    /// The current field holds quoted text: it stays even when it is empty
-    /// (`""`), where an unquoted expansion that gives nothing is removed.
-    keep: bool,
 }
 
 /// Where a command's stdout goes.
@@ -646,34 +635,6 @@ impl From<ReadonlyError> for CommandError {
 impl From<RedirectError> for CommandError {
     fn from(e: RedirectError) -> Self {
         Self::Redirect(e)
-    }
-}
-
-impl Fields {
-    /// Append to the current field. Quoted text keeps the field, also when it
-    /// is empty.
-    fn push(&mut self, text: &str, quoted: bool) {
-        self.current.push_str(text);
-        self.keep |= quoted;
-    }
-
-    /// End the current field and start a new one.
-    fn split(&mut self) {
-        let field = std::mem::take(&mut self.current);
-        if !field.is_empty() || self.keep {
-            self.done.push(field);
-        }
-        self.keep = false;
-    }
-
-    fn finish(mut self) -> Vec<String> {
-        self.split();
-        self.done
-    }
-
-    /// The text where nothing was split (`expand_text`).
-    fn text(self) -> String {
-        self.current
     }
 }
 
@@ -1661,77 +1622,56 @@ impl Executor {
         output.trim_end_matches('\n').to_string()
     }
 
-    /// The fields of a word (§2.6): its parts expanded (parameters, command
-    /// substitutions), the quotes removed, glued together. `"$@"`, and `$@`
-    /// and `$*` unquoted, give a field per positional parameter; an unquoted
-    /// expansion that gives nothing removes its field (`cmd $EMPTY` has no
-    /// argument), unless the word has quotes (`""`).
+    /// The fields of a word (§2.6, see the `expansion` module): the
+    /// expansions (step 1, `expand_word`), field splitting by `IFS` (step 2),
+    /// quote removal (step 4). `"$@"`, and `$@` and `$*` unquoted, give a
+    /// field per positional parameter; an unquoted expansion that gives
+    /// nothing removes its field (`cmd $EMPTY` has no argument), unless the
+    /// word has quotes (`""`).
     ///
-    /// TODO: field splitting of the unquoted expansions by `IFS`, and
-    /// pathname, tilde and arithmetic expansion, are missing.
+    /// TODO: pathname expansion (step 3), tilde and arithmetic expansion.
     fn expand_fields(&mut self, word: &Word) -> Result<Vec<String>, ExpansionError> {
-        let mut fields = Fields::default();
-        self.expand_into(word, false, true, &mut fields)?;
-        Ok(fields.finish())
+        let expanded = self.expand_word(word, false)?;
+        // Read after step 1: a `${IFS=...}` in the word already counts.
+        Ok(expanded.into_fields(&self.shell.env.ifs()))
     }
 
     /// The text of a word where there is no field splitting (the value of an
     /// assignment, the message of `${x?word}`): `$@` is joined by spaces, `$*`
     /// by the first character of `IFS`.
     fn expand_text(&mut self, word: &Word) -> Result<String, ExpansionError> {
-        let mut fields = Fields::default();
-        self.expand_into(word, false, false, &mut fields)?;
-        Ok(fields.text())
+        Ok(self.expand_word(word, false)?.into_text())
     }
 
-    /// Expand the parts of `word` into `fields`: `quoted` inside double quotes,
-    /// `split` when `$@` gives fields of its own.
-    fn expand_into(
-        &mut self,
-        word: &Word,
-        quoted: bool,
-        split: bool,
-        // TODO: i dont like the fields are passed mutably to this function
-        fields: &mut Fields,
-    ) -> Result<(), ExpansionError> {
-        for part in &word.parts {
-            self.expand_part(part, quoted, split, fields)?;
-        }
-        Ok(())
+    /// Step 1 of the expansions (§2.6): the parameters, the command
+    /// substitutions, each part of the word in order. `quoted` inside double
+    /// quotes.
+    fn expand_word(&mut self, word: &Word, quoted: bool) -> Result<ExpandedWord, ExpansionError> {
+        word.parts
+            .iter()
+            .map(|part| self.expand_part(part, quoted))
+            .collect()
     }
 
     fn expand_part(
         &mut self,
         part: &WordPart,
         quoted: bool,
-        split: bool,
-        fields: &mut Fields,
-    ) -> Result<(), ExpansionError> {
+    ) -> Result<ExpandedWord, ExpansionError> {
+        let mut expanded = ExpandedWord::default();
+
         match part {
             // The token type says which escapes apply (`Literal` or `DqText`).
-            WordPart::Literal(token) => fields.push(&token.text(), quoted),
+            WordPart::Literal(token) => expanded.push_text(token.text(), quoted),
             WordPart::SingleQuoted(texts) => {
-                fields.push("", true);
-                for token in texts {
-                    fields.push(token.value, true);
-                }
+                let text: String = texts.iter().map(|token| token.value).collect();
+                expanded.push_text(text, true);
             }
-            WordPart::DoubleQuoted(parts) => {
-                // `""` is an empty field, `"$@"` without parameters is none.
-                if parts.is_empty() {
-                    fields.push("", true);
-                }
-                for part in parts {
-                    // TODO: i dont like this recursion here
-                    self.expand_part(part, true, split, fields)?;
-                }
-            }
-            WordPart::Param(expansion) => {
-                self.expand_parameter(expansion, quoted, split, fields)?
-            }
+            WordPart::DoubleQuoted(parts) => return self.expand_quoted(parts),
+            WordPart::Param(expansion) => return self.expand_parameter(expansion, quoted),
             WordPart::CmdSub(cmdsub) => {
                 let output = self.cmdsub(cmdsub);
-                fields.push(&output, quoted);
+                expanded.push_result(output, quoted);
             }
             WordPart::Backquoted(token) => {
                 let program = backquoted_program(token.value, quoted);
@@ -1740,47 +1680,62 @@ impl Executor {
                         .execute_str(&program)
                         .unwrap_or(ExecStatus::SYNTAX_ERROR)
                 });
-                fields.push(&output, quoted);
+                expanded.push_result(output, quoted);
             }
         }
-        Ok(())
+
+        Ok(expanded)
     }
 
-    /// Expand a parameter expansion into `fields` (§2.6.2). The words of the
-    /// operators are expanded only when they are used.
+    /// The parts between double quotes, all quoted: `""` is an empty field,
+    /// `"$@"` without parameters is none.
+    fn expand_quoted(&mut self, parts: &[WordPart]) -> Result<ExpandedWord, ExpansionError> {
+        if parts.is_empty() {
+            let mut expanded = ExpandedWord::default();
+            expanded.push_text("", true);
+            return Ok(expanded);
+        }
+
+        parts
+            .iter()
+            .map(|part| self.expand_part(part, true))
+            .collect()
+    }
+
+    /// A parameter expansion (§2.6.2). The words of the operators are
+    /// expanded only when they are used.
     fn expand_parameter(
         &mut self,
         expansion: &ParamExpansion,
         quoted: bool,
-        split: bool,
-        fields: &mut Fields,
-    ) -> Result<(), ExpansionError> {
+    ) -> Result<ExpandedWord, ExpansionError> {
         let param = expansion.param;
         let value = self.shell.parameter(&param);
+        let mut expanded = ExpandedWord::default();
 
         // Between double quotes the expansion is a field even when it gives
         // nothing (`"${x:-}"`), but for `"$@"` without parameters.
         if quoted && param != Parameter::Special(Special::At) {
-            fields.push("", true);
+            expanded.push_text("", true);
         }
 
         // Unset, or null too with the colon (`${x:-word}`).
         let missing = |colon: bool| value.as_deref().is_none_or(|v| colon && v.is_empty());
 
         match &expansion.op {
-            None => self.push_value(param, value, quoted, split, fields),
+            None => expanded.append(self.parameter_value(param, value, quoted)),
             Some(ParamOp::Length) => {
                 let length = match param {
                     Parameter::Special(Special::At | Special::Star) => self.shell.positional.len(),
                     _ => value.unwrap_or_default().chars().count(),
                 };
-                fields.push(&length.to_string(), quoted);
+                expanded.push_result(length.to_string(), quoted);
             }
             Some(ParamOp::Default { colon, word }) => {
                 if missing(*colon) {
-                    self.expand_into(word, quoted, split, fields)?;
+                    expanded.append(self.operator_word(word, quoted)?);
                 } else {
-                    self.push_value(param, value, quoted, split, fields);
+                    expanded.append(self.parameter_value(param, value, quoted));
                 }
             }
             Some(ParamOp::Assign { colon, word }) => {
@@ -1795,9 +1750,9 @@ impl Executor {
                         .env
                         .assign(name, text.clone())
                         .map_err(|e| ExpansionError(e.to_string()))?;
-                    fields.push(&text, quoted);
+                    expanded.push_result(text, quoted);
                 } else {
-                    self.push_value(param, value, quoted, split, fields);
+                    expanded.append(self.parameter_value(param, value, quoted));
                 }
             }
             Some(ParamOp::Error { colon, word }) => {
@@ -1810,57 +1765,67 @@ impl Executor {
                     };
                     return Err(ExpansionError(format!("{param}: {message}")));
                 }
-                self.push_value(param, value, quoted, split, fields);
+                expanded.append(self.parameter_value(param, value, quoted));
             }
             Some(ParamOp::Alternative { colon, word }) => {
                 if !missing(*colon) {
-                    self.expand_into(word, quoted, split, fields)?;
+                    expanded.append(self.operator_word(word, quoted)?);
                 }
             }
             // TODO: for `$@` and `$*` the pattern applies to each parameter.
             Some(ParamOp::RemoveSuffix { largest, pattern }) => {
                 let pattern = Pattern::new(&self.expand_pattern(pattern)?);
                 let value = value.unwrap_or_default();
-                fields.push(pattern.strip_suffix(&value, *largest), quoted);
+                expanded.push_result(pattern.strip_suffix(&value, *largest), quoted);
             }
             Some(ParamOp::RemovePrefix { largest, pattern }) => {
                 let pattern = Pattern::new(&self.expand_pattern(pattern)?);
                 let value = value.unwrap_or_default();
-                fields.push(pattern.strip_prefix(&value, *largest), quoted);
+                expanded.push_result(pattern.strip_prefix(&value, *largest), quoted);
             }
         }
-        Ok(())
+
+        Ok(expanded)
     }
 
-    /// Push the value of a parameter, empty when it is unset: `"$@"`, and `$@`
-    /// and `$*` unquoted, give a field per positional parameter, the first and
-    /// the last glued to the text around them (`"a$@b"`). `"$*"` is one field.
+    /// The word of `${x:-word}`/`${x:+word}`: it is what the expansion
+    /// gives, so its unquoted text is split too (`${u:-a b}` gives two
+    /// fields), what is quoted in it is not.
+    fn operator_word(&mut self, word: &Word, quoted: bool) -> Result<ExpandedWord, ExpansionError> {
+        Ok(self.expand_word(word, quoted)?.into_expansion())
+    }
+
+    /// The value of a parameter, empty when it is unset. `"$@"`, and `$@` and
+    /// `$*` unquoted, give each positional parameter with a boundary between
+    /// them, the first and the last glued to the text around them (`"a$@b"`).
+    /// `"$*"` is one field, joined by the `IFS` separator.
     // TODO: `set -u` makes an unset parameter an error.
-    fn push_value(
+    fn parameter_value(
         &self,
         param: Parameter,
         value: Option<String>,
         quoted: bool,
-        split: bool,
-        fields: &mut Fields,
-    ) {
-        let each = match param {
-            Parameter::Special(Special::At) => split,
-            Parameter::Special(Special::Star) => split && !quoted,
-            _ => false,
-        };
+    ) -> ExpandedWord {
+        let mut expanded = ExpandedWord::default();
 
-        if !each {
-            fields.push(&value.unwrap_or_default(), quoted);
-            return;
-        }
+        // What stands between the parameters where nothing is split.
+        let joined = match param {
+            Parameter::Special(Special::At) => " ".to_string(),
+            Parameter::Special(Special::Star) if !quoted => self.shell.env.ifs().separator(),
+            _ => {
+                expanded.push_result(value.unwrap_or_default(), quoted);
+                return expanded;
+            }
+        };
 
         for (i, value) in self.shell.positional.iter().enumerate() {
             if i > 0 {
-                fields.split();
+                expanded.push_boundary(joined.clone());
             }
-            fields.push(value, quoted);
+            expanded.push_result(value.clone(), quoted);
         }
+
+        expanded
     }
 
     /// The pattern of `${x%pattern}` and the like (§2.13.1), as `Pattern`
@@ -1892,9 +1857,7 @@ impl Executor {
                 }
             }
             part => {
-                let mut fields = Fields::default();
-                self.expand_part(part, quoted, false, &mut fields)?;
-                let text = fields.text();
+                let text = self.expand_part(part, quoted)?.into_text();
 
                 if quoted || matches!(part, WordPart::SingleQuoted(_) | WordPart::Literal(_)) {
                     for c in text.chars() {
@@ -1945,9 +1908,10 @@ impl Executor {
     }
 
     /// The word of a redirection, which must give exactly one field (bash:
-    /// `>$EMPTY` is an ambiguous redirect).
+    /// `>$EMPTY` is an ambiguous redirect). It is not split by `IFS` (§2.7,
+    /// like dash: `>$x` with `x="a b"` opens `a b`).
     fn expand_target(&mut self, word: &Word) -> Result<String, CommandError> {
-        let fields = self.expand_fields(word)?;
+        let fields = self.expand_word(word, false)?.into_fields(&Ifs::null());
 
         match <[String; 1]>::try_from(fields) {
             Ok([field]) => Ok(field),
