@@ -1,10 +1,9 @@
 use crate::{
     builtin::{self, Builtin, BuiltinDef, Kind, Status},
-    expansion::{ExpandedWord, Ifs},
+    expansion::{self, ExpansionError, Host, Substitution},
     invocation::{Invocation, Source},
     job::{Job, JobBuilder, JobExit, JobTable},
     nix::{self, ForkResult, Pid, SigHandler, Signal, close, dup2_raw},
-    pattern::Pattern,
     shell::{JOB_CONTROL_SIGNALS, ReadonlyError, Shell},
     syntax::*,
     tokenizer::{BufTokenizer, TokenType, Tokenizer, UnbufferedTokenizer},
@@ -202,31 +201,6 @@ fn spawn_failure(program: &str, err: &io::Error) -> ExecStatus {
     }
 }
 
-/// The program inside `` `...` ``: without the backquotes, and with the
-/// backslashes that escape `$`, `` ` `` and `\\` removed (also `"` inside double
-/// quotes); the others stay (§2.6.3).
-fn backquoted_program(raw: &str, quoted: bool) -> String {
-    let inner = raw
-        .strip_prefix('`')
-        .and_then(|raw| raw.strip_suffix('`'))
-        .unwrap_or(raw);
-
-    let mut program = String::with_capacity(inner.len());
-    let mut chars = inner.chars().peekable();
-    while let Some(c) = chars.next() {
-        let escaped = chars
-            .peek()
-            .is_some_and(|&next| matches!(next, '$' | '`' | '\\') || (quoted && next == '"'));
-        if c == '\\' && escaped {
-            program.extend(chars.next());
-        } else {
-            program.push(c);
-        }
-    }
-
-    program
-}
-
 /// Lines keep their newline: a continuation line ends with "\\\n" (or "\\\r\n").
 /// Cut it and paste the next line on it.
 fn join_continuations(input: &[String]) -> Vec<String> {
@@ -260,8 +234,8 @@ pub struct Executor {
     shell: Shell,
     /// The jobs that got stopped or that run in the background, by job number.
     jobs: JobTable,
-    /// The status of the last command substitution since the command being
-    /// expanded started: the status of a command without a command name
+    /// The status of the last command substitution of the command being run
+    /// (reset by `command`): the status of a command without a command name
     /// (`X=$(false)`, §2.9.1).
     cmdsub_status: Option<ExecStatus>,
     /// The loops running in this process, counted by [`LoopGuard`]: a
@@ -336,6 +310,8 @@ struct SimpleCommand {
     redirections: Vec<Redirection>,
     /// The `VAR=x` prefixes: name and expanded value.
     envs: Vec<(String, String)>,
+    /// The built-in the command name names, if any.
+    builtin: Option<BuiltinDef>,
 }
 
 /// A redirection that cannot be set up; the command is not run.
@@ -354,12 +330,6 @@ enum RedirectError {
     Apply(io::Error),
 }
 
-/// An expansion that can't be done (§2.8.1): `${x?}` with `x` unset,
-/// `${1=x}`, `${x=y}` with `x` readonly. The message, without `rush: `.
-// TODO: handled by the application's error handler (TODO.md §10).
-#[derive(Debug, Clone)]
-struct ExpansionError(String);
-
 /// An error that stops a command before it runs, sorted like §2.8.1, whose
 /// table decides what it does to a non-interactive shell
 /// (`Executor::command_error`).
@@ -370,8 +340,11 @@ enum CommandError {
     Expansion(ExpansionError),
     /// A readonly variable assigned: shall exit.
     Assignment(ReadonlyError),
-    /// Shall exit only for a special built-in.
-    Redirect(RedirectError),
+    /// Shall exit only for a special built-in (`for_utility`).
+    Redirect {
+        error: RedirectError,
+        special_builtin: bool,
+    },
 }
 
 impl fmt::Display for RedirectError {
@@ -604,9 +577,27 @@ impl RedirectController {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SyntaxError;
 
-impl fmt::Display for ExpansionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+impl CommandError {
+    /// The error of a command whose utility is `builtin`: a redirection error
+    /// on a special built-in shall exit.
+    fn for_utility(self, builtin: Option<BuiltinDef>) -> Self {
+        match self {
+            Self::Redirect { error, .. } => Self::Redirect {
+                error,
+                special_builtin: builtin.is_some_and(|def| def.kind == Kind::Special),
+            },
+            e => e,
+        }
+    }
+
+    /// What it does to a non-interactive shell (§2.8.1).
+    fn shall_exit(&self) -> bool {
+        match self {
+            Self::Expansion(_) | Self::Assignment(_) => true,
+            Self::Redirect {
+                special_builtin, ..
+            } => *special_builtin,
+        }
     }
 }
 
@@ -615,7 +606,7 @@ impl fmt::Display for CommandError {
         match self {
             Self::Expansion(e) => write!(f, "{e}"),
             Self::Assignment(e) => write!(f, "{e}"),
-            Self::Redirect(e) => write!(f, "{e}"),
+            Self::Redirect { error, .. } => write!(f, "{error}"),
         }
     }
 }
@@ -633,8 +624,11 @@ impl From<ReadonlyError> for CommandError {
 }
 
 impl From<RedirectError> for CommandError {
-    fn from(e: RedirectError) -> Self {
-        Self::Redirect(e)
+    fn from(error: RedirectError) -> Self {
+        Self::Redirect {
+            error,
+            special_builtin: false,
+        }
     }
 }
 
@@ -960,12 +954,9 @@ impl Executor {
     /// (`special_builtin`); see [`Executor::exits`] for `in_child`. Otherwise
     /// the command fails with 1.
     // TODO: handled by the application's error handler (TODO.md §10).
-    fn command_error(&self, e: CommandError, special_builtin: bool, in_child: bool) -> CommandRun {
-        let shall_exit = match e {
-            CommandError::Expansion(_) | CommandError::Assignment(_) => true,
-            CommandError::Redirect(_) => special_builtin,
-        };
-        CommandRun::Done(Self::fail(e, shall_exit && self.exits(in_child)))
+    fn command_error(&self, e: CommandError, in_child: bool) -> CommandRun {
+        let exit = e.shall_exit() && self.exits(in_child);
+        CommandRun::Done(Self::fail(e, exit))
     }
 
     /// An error that "shall exit" (§2.8.1) exits a non-interactive shell, but
@@ -1005,7 +996,7 @@ impl Executor {
             match RedirectController::from_redirects(&cmd.redirections, &self.shell.internal_fds())
             {
                 Ok(controller) => controller,
-                Err(e) => return self.command_error(e.into(), false, state.in_pipeline),
+                Err(e) => return self.command_error(e.into(), state.in_pipeline),
             };
 
         let mut command = process::Command::new(&cmd.program);
@@ -1195,7 +1186,7 @@ impl Executor {
         let redirect_controller =
             match RedirectController::from_redirects(redirections, &self.shell.internal_fds()) {
                 Ok(controller) => controller,
-                Err(e) => return self.command_error(e.into(), false, in_pipeline),
+                Err(e) => return self.command_error(e.into(), in_pipeline),
             };
 
         // Inside a pipeline the child writes to a new pipe, whose read end is the
@@ -1358,7 +1349,7 @@ impl Executor {
     ) -> CommandRun {
         let redirections = match self.expand_redirects(redirections) {
             Ok(redirections) => redirections,
-            Err(e) => return self.command_error(e, false, state.in_pipeline),
+            Err(e) => return self.command_error(e, state.in_pipeline),
         };
 
         // `fork_child` applies the redirections to the child.
@@ -1370,7 +1361,7 @@ impl Executor {
 
         let guard = match RedirectGuard::open(&redirections, &mut self.shell) {
             Ok(guard) => guard,
-            Err(e) => return self.command_error(e.into(), false, false),
+            Err(e) => return self.command_error(e.into(), false),
         };
 
         let status = self.compound_body(command);
@@ -1441,7 +1432,7 @@ impl Executor {
             Some(words) => {
                 let mut values = Vec::new();
                 for word in words {
-                    match self.expand_fields(word) {
+                    match expansion::fields(word, self) {
                         Ok(fields) => values.extend(fields),
                         // TODO: handled by the application's error handler
                         // (TODO.md §10).
@@ -1564,20 +1555,22 @@ impl Executor {
         }
     }
 
-    /// `$(list)`: the output of the list run in a forked shell, without the
-    /// trailing newlines.
-    fn cmdsub(&mut self, cmdsub: &CmdSub) -> String {
-        self.command_output(|executor| executor.list(&cmdsub.seq_list))
-    }
+    /// Run a command substitution in a forked shell (§2.6.3) and give its
+    /// output. Its status is kept in `cmdsub_status`.
+    fn command_output(&mut self, substitution: Substitution) -> Vec<u8> {
+        let body = |executor: &mut Self| match substitution {
+            Substitution::List(cmdsub) => executor.list(&cmdsub.seq_list),
+            Substitution::Backquoted(program) => executor
+                .execute_str(&program)
+                .unwrap_or(ExecStatus::SYNTAX_ERROR),
+        };
 
-    /// The output of `body` run in a forked shell, without the trailing
-    /// newlines: `$(...)` and `` `...` ``.
-    fn command_output(&mut self, body: impl FnOnce(&mut Self) -> ExecStatus) -> String {
         let (mut reader, writer) = match io::pipe() {
             Ok(pipe) => pipe,
             Err(e) => {
                 eprintln!("rush: pipe: {}", nix::error_message(&e));
-                return String::new();
+                self.cmdsub_status = Some(ExecStatus::FAILURE);
+                return Vec::new();
             }
         };
 
@@ -1618,260 +1611,7 @@ impl Executor {
         };
         self.cmdsub_status = Some(status);
 
-        let output = String::from_utf8_lossy(&output);
-        output.trim_end_matches('\n').to_string()
-    }
-
-    /// The fields of a word (§2.6, see the `expansion` module): the
-    /// expansions (step 1, `expand_word`), field splitting by `IFS` (step 2),
-    /// quote removal (step 4). `"$@"`, and `$@` and `$*` unquoted, give a
-    /// field per positional parameter; an unquoted expansion that gives
-    /// nothing removes its field (`cmd $EMPTY` has no argument), unless the
-    /// word has quotes (`""`).
-    ///
-    /// TODO: pathname expansion (step 3), tilde and arithmetic expansion.
-    fn expand_fields(&mut self, word: &Word) -> Result<Vec<String>, ExpansionError> {
-        let expanded = self.expand_word(word, false)?;
-        // Read after step 1: a `${IFS=...}` in the word already counts.
-        Ok(expanded.into_fields(&self.shell.env.ifs()))
-    }
-
-    /// The text of a word where there is no field splitting (the value of an
-    /// assignment, the message of `${x?word}`): `$@` is joined by spaces, `$*`
-    /// by the first character of `IFS`.
-    fn expand_text(&mut self, word: &Word) -> Result<String, ExpansionError> {
-        Ok(self.expand_word(word, false)?.into_text())
-    }
-
-    /// Step 1 of the expansions (§2.6): the parameters, the command
-    /// substitutions, each part of the word in order. `quoted` inside double
-    /// quotes.
-    fn expand_word(&mut self, word: &Word, quoted: bool) -> Result<ExpandedWord, ExpansionError> {
-        word.parts
-            .iter()
-            .map(|part| self.expand_part(part, quoted))
-            .collect()
-    }
-
-    fn expand_part(
-        &mut self,
-        part: &WordPart,
-        quoted: bool,
-    ) -> Result<ExpandedWord, ExpansionError> {
-        let mut expanded = ExpandedWord::default();
-
-        match part {
-            // The token type says which escapes apply (`Literal` or `DqText`).
-            WordPart::Literal(token) => expanded.push_text(token.text(), quoted),
-            WordPart::SingleQuoted(texts) => {
-                let text: String = texts.iter().map(|token| token.value).collect();
-                expanded.push_text(text, true);
-            }
-            WordPart::DoubleQuoted(parts) => return self.expand_quoted(parts),
-            WordPart::Param(expansion) => return self.expand_parameter(expansion, quoted),
-            WordPart::CmdSub(cmdsub) => {
-                let output = self.cmdsub(cmdsub);
-                expanded.push_result(output, quoted);
-            }
-            WordPart::Backquoted(token) => {
-                let program = backquoted_program(token.value, quoted);
-                let output = self.command_output(|executor| {
-                    executor
-                        .execute_str(&program)
-                        .unwrap_or(ExecStatus::SYNTAX_ERROR)
-                });
-                expanded.push_result(output, quoted);
-            }
-        }
-
-        Ok(expanded)
-    }
-
-    /// The parts between double quotes, all quoted: `""` is an empty field,
-    /// `"$@"` without parameters is none.
-    fn expand_quoted(&mut self, parts: &[WordPart]) -> Result<ExpandedWord, ExpansionError> {
-        if parts.is_empty() {
-            let mut expanded = ExpandedWord::default();
-            expanded.push_text("", true);
-            return Ok(expanded);
-        }
-
-        parts
-            .iter()
-            .map(|part| self.expand_part(part, true))
-            .collect()
-    }
-
-    /// A parameter expansion (§2.6.2). The words of the operators are
-    /// expanded only when they are used.
-    fn expand_parameter(
-        &mut self,
-        expansion: &ParamExpansion,
-        quoted: bool,
-    ) -> Result<ExpandedWord, ExpansionError> {
-        let param = expansion.param;
-        let value = self.shell.parameter(&param);
-        let mut expanded = ExpandedWord::default();
-
-        // Between double quotes the expansion is a field even when it gives
-        // nothing (`"${x:-}"`), but for `"$@"` without parameters.
-        if quoted && param != Parameter::Special(Special::At) {
-            expanded.push_text("", true);
-        }
-
-        // Unset, or null too with the colon (`${x:-word}`).
-        let missing = |colon: bool| value.as_deref().is_none_or(|v| colon && v.is_empty());
-
-        match &expansion.op {
-            None => expanded.append(self.parameter_value(param, value, quoted)),
-            Some(ParamOp::Length) => {
-                let length = match param {
-                    Parameter::Special(Special::At | Special::Star) => self.shell.positional.len(),
-                    _ => value.unwrap_or_default().chars().count(),
-                };
-                expanded.push_result(length.to_string(), quoted);
-            }
-            Some(ParamOp::Default { colon, word }) => {
-                if missing(*colon) {
-                    expanded.append(self.operator_word(word, quoted)?);
-                } else {
-                    expanded.append(self.parameter_value(param, value, quoted));
-                }
-            }
-            Some(ParamOp::Assign { colon, word }) => {
-                if missing(*colon) {
-                    let Parameter::Name(name) = param else {
-                        return Err(ExpansionError(format!(
-                            "${param}: cannot assign in this way"
-                        )));
-                    };
-                    let text = self.expand_text(word)?;
-                    self.shell
-                        .env
-                        .assign(name, text.clone())
-                        .map_err(|e| ExpansionError(e.to_string()))?;
-                    expanded.push_result(text, quoted);
-                } else {
-                    expanded.append(self.parameter_value(param, value, quoted));
-                }
-            }
-            Some(ParamOp::Error { colon, word }) => {
-                if missing(*colon) {
-                    let message = self.expand_text(word)?;
-                    let message = match message.as_str() {
-                        "" if *colon => "parameter null or not set",
-                        "" => "parameter not set",
-                        message => message,
-                    };
-                    return Err(ExpansionError(format!("{param}: {message}")));
-                }
-                expanded.append(self.parameter_value(param, value, quoted));
-            }
-            Some(ParamOp::Alternative { colon, word }) => {
-                if !missing(*colon) {
-                    expanded.append(self.operator_word(word, quoted)?);
-                }
-            }
-            // TODO: for `$@` and `$*` the pattern applies to each parameter.
-            Some(ParamOp::RemoveSuffix { largest, pattern }) => {
-                let pattern = Pattern::new(&self.expand_pattern(pattern)?);
-                let value = value.unwrap_or_default();
-                expanded.push_result(pattern.strip_suffix(&value, *largest), quoted);
-            }
-            Some(ParamOp::RemovePrefix { largest, pattern }) => {
-                let pattern = Pattern::new(&self.expand_pattern(pattern)?);
-                let value = value.unwrap_or_default();
-                expanded.push_result(pattern.strip_prefix(&value, *largest), quoted);
-            }
-        }
-
-        Ok(expanded)
-    }
-
-    /// The word of `${x:-word}`/`${x:+word}`: it is what the expansion
-    /// gives, so its unquoted text is split too (`${u:-a b}` gives two
-    /// fields), what is quoted in it is not.
-    fn operator_word(&mut self, word: &Word, quoted: bool) -> Result<ExpandedWord, ExpansionError> {
-        Ok(self.expand_word(word, quoted)?.into_expansion())
-    }
-
-    /// The value of a parameter, empty when it is unset. `"$@"`, and `$@` and
-    /// `$*` unquoted, give each positional parameter with a boundary between
-    /// them, the first and the last glued to the text around them (`"a$@b"`).
-    /// `"$*"` is one field, joined by the `IFS` separator.
-    // TODO: `set -u` makes an unset parameter an error.
-    fn parameter_value(
-        &self,
-        param: Parameter,
-        value: Option<String>,
-        quoted: bool,
-    ) -> ExpandedWord {
-        let mut expanded = ExpandedWord::default();
-
-        // What stands between the parameters where nothing is split.
-        let joined = match param {
-            Parameter::Special(Special::At) => " ".to_string(),
-            Parameter::Special(Special::Star) if !quoted => self.shell.env.ifs().separator(),
-            _ => {
-                expanded.push_result(value.unwrap_or_default(), quoted);
-                return expanded;
-            }
-        };
-
-        for (i, value) in self.shell.positional.iter().enumerate() {
-            if i > 0 {
-                expanded.push_boundary(joined.clone());
-            }
-            expanded.push_result(value.clone(), quoted);
-        }
-
-        expanded
-    }
-
-    /// The pattern of `${x%pattern}` and the like (§2.13.1), as `Pattern`
-    /// reads it: what was quoted gets a `\` before its pattern characters, so
-    /// that it matches itself (`${x#"*"}`); unquoted text keeps its own
-    /// backslashes, and what unquoted expansions give stays a pattern
-    /// (`p='*'; ${x#$p}`).
-    fn expand_pattern(&mut self, word: &Word) -> Result<String, ExpansionError> {
-        let mut pattern = String::new();
-        for part in &word.parts {
-            self.pattern_part(part, false, &mut pattern)?;
-        }
-        Ok(pattern)
-    }
-
-    fn pattern_part(
-        &mut self,
-        part: &WordPart,
-        quoted: bool,
-        pattern: &mut String,
-    ) -> Result<(), ExpansionError> {
-        match part {
-            WordPart::Literal(token) if !quoted && token.t_type == TokenType::Literal => {
-                pattern.push_str(token.value);
-            }
-            WordPart::DoubleQuoted(parts) => {
-                for part in parts {
-                    self.pattern_part(part, true, pattern)?;
-                }
-            }
-            part => {
-                let text = self.expand_part(part, quoted)?.into_text();
-
-                if quoted || matches!(part, WordPart::SingleQuoted(_) | WordPart::Literal(_)) {
-                    for c in text.chars() {
-                        if matches!(c, '*' | '?' | '[' | '\\') {
-                            pattern.push('\\');
-                        }
-                        pattern.push(c);
-                    }
-                } else {
-                    pattern.push_str(&text);
-                }
-            }
-        }
-        Ok(())
+        output
     }
 
     /// The redirections with their words expanded: the file names, and the fds
@@ -1889,10 +1629,10 @@ impl Executor {
                 Redirect::FileRedirect(file) => Ok(Redirection::File {
                     fd: file.redirect_fd,
                     kind: file.file_kind,
-                    path: self.expand_target(&file.filename)?,
+                    path: self.redirect_target(&file.filename)?,
                 }),
                 Redirect::Dup(dup) => {
-                    let target = self.expand_target(&dup.target)?;
+                    let target = self.redirect_target(&dup.target)?;
                     if target == "-" {
                         return Ok(Redirection::Close { fd: dup.fd });
                     }
@@ -1907,153 +1647,156 @@ impl Executor {
             .collect()
     }
 
-    /// The word of a redirection, which must give exactly one field (bash:
-    /// `>$EMPTY` is an ambiguous redirect). It is not split by `IFS` (§2.7,
-    /// like dash: `>$x` with `x="a b"` opens `a b`).
-    fn expand_target(&mut self, word: &Word) -> Result<String, CommandError> {
-        let fields = self.expand_word(word, false)?.into_fields(&Ifs::null());
+    /// The word of a redirection, which must give exactly one field.
+    fn redirect_target(&mut self, word: &Word) -> Result<String, CommandError> {
+        expansion::target(word, self)?
+            .ok_or_else(|| RedirectError::BadTarget(word.to_string()).into())
+    }
 
-        match <[String; 1]>::try_from(fields) {
-            Ok([field]) => Ok(field),
-            Err(_) => Err(RedirectError::BadTarget(word.to_string()).into()),
+    /// A simple command: its words expanded, then run.
+    fn unsub_command(&mut self, cmd: &UnsubCommand, state: PipelineState) -> CommandRun {
+        match self.expand_command(cmd) {
+            Ok(Some(command)) => self.run_simple_command(command, state),
+            // No command name is left (`$EMPTY`, `"$@"` without parameters):
+            // the prefixes and the redirections are handled like an
+            // assignment's.
+            Ok(None) => self.assignments(&cmd.envs, &cmd.redirections, state),
+            Err(e) => self.command_error(e, state.in_pipeline),
         }
     }
 
-    fn unsub_command(&mut self, cmd: &UnsubCommand, state: PipelineState) -> CommandRun {
-        self.cmdsub_status = None;
-
-        // The words first, then the redirections, then the prefixes (§2.9.1).
-        let mut words = Vec::new();
+    /// The words of a simple command, expanded in the steps of §2.9.1:
+    /// 1. the assignments and the redirections are kept for steps 3 and 4;
+    /// 2. the other words, the command name and the arguments, into fields;
+    /// 3. the redirection words (the files are opened when the command runs);
+    /// 4. the values of the `VAR=x` prefixes.
+    ///
+    /// `None` when step 2 gives no command name: the rest is done by
+    /// [`assignments`](Self::assignments).
+    fn expand_command(
+        &mut self,
+        cmd: &UnsubCommand,
+    ) -> Result<Option<SimpleCommand>, CommandError> {
+        // Step 2.
+        let mut fields = Vec::new();
         for word in iter::once(&cmd.program).chain(&cmd.arguments) {
-            match self.expand_fields(word) {
-                Ok(fields) => words.extend(fields),
-                Err(e) => return self.command_error(e.into(), false, state.in_pipeline),
-            }
+            fields.extend(expansion::fields(word, self)?);
         }
-
-        // No command name is left (`$EMPTY`, `"$@"` without parameters): the
-        // prefixes and the redirections are handled like an assignment's.
-        let mut words = words.into_iter();
-        let Some(program) = words.next() else {
-            return self.assignments(&cmd.envs, &cmd.redirections, state);
+        let mut fields = fields.into_iter();
+        let Some(program) = fields.next() else {
+            return Ok(None);
         };
-        let arguments: Vec<String> = words.collect();
+        let builtin = builtin::find(&program);
 
-        let def = builtin::find(&program);
-        // A redirection error on a special built-in exits a non-interactive
-        // shell (§2.8.1).
-        let special = def.is_some_and(|def| def.kind == Kind::Special);
+        // Step 3.
+        let redirections = self
+            .expand_redirects(&cmd.redirections)
+            .map_err(|e| e.for_utility(builtin))?;
 
-        let redirections = match self.expand_redirects(&cmd.redirections) {
-            Ok(redirections) => redirections,
-            Err(e) => return self.command_error(e, special, state.in_pipeline),
-        };
-
+        // Step 4.
         let mut envs = Vec::with_capacity(cmd.envs.len());
         for var in &cmd.envs {
-            match self.expand_text(&var.value) {
-                Ok(value) => envs.push((var.key.to_string(), value)),
-                Err(e) => return self.command_error(e.into(), special, state.in_pipeline),
-            }
+            envs.push((var.key.to_string(), expansion::text(&var.value, self)?));
         }
 
-        let expanded = SimpleCommand {
+        Ok(Some(SimpleCommand {
             program,
-            arguments,
+            arguments: fields.collect(),
             redirections,
             envs,
-        };
+            builtin,
+        }))
+    }
 
-        match def {
+    /// Run a simple command after its expansions: a built-in in the shell
+    /// process, or in a forked child inside a pipeline; any other program is
+    /// spawned.
+    fn run_simple_command(&mut self, cmd: SimpleCommand, state: PipelineState) -> CommandRun {
+        match cmd.builtin {
             // The prefixes go to the program's environment only, but a readonly
             // one is an error all the same (§2.9.1): the program doesn't run.
             None => {
-                let readonly = expanded
+                let readonly = cmd
                     .envs
                     .iter()
                     .find_map(|(name, _)| self.shell.env.check_assignable(name).err());
                 match readonly {
-                    Some(e) => self.command_error(e.into(), false, state.in_pipeline),
-                    None => self.simple_command(&expanded, state),
+                    Some(e) => self.command_error(e.into(), state.in_pipeline),
+                    None => self.simple_command(&cmd, state),
                 }
             }
             // A built-in in a pipeline gets its own process like any other command:
             // it must not change or exit the shell. `fork_child` applies its
             // redirections to the child (a redirection error ends the child),
             // nothing is left for `exec` to apply.
-            Some(def) if state.in_pipeline => self.fork_child(
-                SpawnType::Subshell,
-                state,
-                &expanded.redirections,
-                |executor| executor.run_builtin(&expanded, def, RedirectGuard::none()),
-            ),
+            Some(def) if state.in_pipeline => {
+                self.fork_child(SpawnType::Subshell, state, &cmd.redirections, |executor| {
+                    executor.run_builtin(&cmd, def, RedirectGuard::none())
+                })
+            }
             // Outside a pipeline the built-in runs in the shell: its redirections
             // are applied to the shell while it runs.
-            Some(def) => match RedirectGuard::open(&expanded.redirections, &mut self.shell) {
-                Ok(guard) => CommandRun::Done(self.run_builtin(&expanded, def, guard)),
-                Err(e) => self.command_error(e.into(), special, false),
+            Some(def) => match RedirectGuard::open(&cmd.redirections, &mut self.shell) {
+                Ok(guard) => CommandRun::Done(self.run_builtin(&cmd, def, guard)),
+                Err(e) => self.command_error(CommandError::from(e).for_utility(Some(def)), false),
             },
         }
     }
 
-    /// `a=1 b=2` with no command: set the shell variables.
-    fn simple_assignment(
-        &mut self,
-        assignment: &SimpleAssignment,
-        state: PipelineState,
-    ) -> CommandRun {
-        self.cmdsub_status = None;
-        self.assignments(&assignment.envs, &assignment.redirections, state)
-    }
-
-    /// A command without a command name: the assignments go to the shell, the
-    /// redirections are performed. Its status is the one of the last command
-    /// substitution, 0 when there was none (§2.9.1: `X=$(false)` fails).
+    /// A command without a command name (`a=1 b=2`, or words that expand to
+    /// nothing): the redirections are performed, then the assignments go to
+    /// the shell. Its status is the one of the last command substitution, 0
+    /// when there was none (§2.9.1: `X=$(false)` fails).
     fn assignments(
         &mut self,
         envs: &[AssignmentWord],
         redirections: &[Redirect],
         state: PipelineState,
     ) -> CommandRun {
+        match self.assign_all(envs, redirections, state.in_pipeline) {
+            Ok(status) => CommandRun::Done(status),
+            Err(e) => self.command_error(e, state.in_pipeline),
+        }
+    }
+
+    /// [`assignments`](Self::assignments), its errors returned.
+    fn assign_all(
+        &mut self,
+        envs: &[AssignmentWord],
+        redirections: &[Redirect],
+        in_pipeline: bool,
+    ) -> Result<ExecStatus, CommandError> {
         // The redirections are still performed (`a=1 >file` creates the file),
         // and when they fail the variables are left untouched. The files are
         // closed when the controller is dropped.
-        let redirections = match self.expand_redirects(redirections) {
-            Ok(redirections) => redirections,
-            Err(e) => return self.command_error(e, false, state.in_pipeline),
-        };
-        if let Err(e) =
-            RedirectController::from_redirects(&redirections, &self.shell.internal_fds())
-        {
-            return self.command_error(e.into(), false, state.in_pipeline);
-        }
+        let redirections = self.expand_redirects(redirections)?;
+        RedirectController::from_redirects(&redirections, &self.shell.internal_fds())?;
 
         // Each command of a pipeline runs in its own process: the assignment
         // would only change a child's variables, which are thrown away.
-        if state.in_pipeline {
-            return CommandRun::Done(ExecStatus::SUCCESS);
+        if in_pipeline {
+            return Ok(ExecStatus::SUCCESS);
         }
 
         // An exported variable keeps the attribute: assigning it changes the
         // environment of the next commands. A readonly one stops the assignments
         // (the ones before stay).
         for var in envs {
-            let value = match self.expand_text(&var.value) {
-                Ok(value) => value,
-                Err(e) => return self.command_error(e.into(), false, false),
-            };
-            if let Err(e) = self.shell.env.assign(var.key, value) {
-                return self.command_error(e.into(), false, false);
-            }
+            let value = expansion::text(&var.value, self)?;
+            self.shell.env.assign(var.key, value)?;
         }
 
-        let status = self.cmdsub_status.unwrap_or(ExecStatus::SUCCESS);
-        CommandRun::Done(status)
+        Ok(self.cmdsub_status.unwrap_or(ExecStatus::SUCCESS))
     }
 
     fn command(&mut self, command: &Command, state: PipelineState) -> CommandRun {
+        // The command substitutions counted are the ones of this command.
+        self.cmdsub_status = None;
+
         match command {
-            Command::SimpleAssignment(assignment) => self.simple_assignment(assignment, state),
+            Command::SimpleAssignment(assignment) => {
+                self.assignments(&assignment.envs, &assignment.redirections, state)
+            }
             Command::UnsubCommand(command) => self.unsub_command(command, state),
             Command::Compound {
                 command,
@@ -2412,6 +2155,22 @@ impl Executor {
                 eprintln!("{line}");
             }
         }
+    }
+}
+
+/// Word expansion reads the shell through the executor, which carries out its
+/// effects: it runs the command substitutions and assigns `${x=word}`.
+impl Host for Executor {
+    fn shell(&self) -> &Shell {
+        &self.shell
+    }
+
+    fn run(&mut self, substitution: Substitution) -> Vec<u8> {
+        self.command_output(substitution)
+    }
+
+    fn assign(&mut self, name: &str, value: String) -> Result<(), ReadonlyError> {
+        self.shell.env.assign(name, value)
     }
 }
 

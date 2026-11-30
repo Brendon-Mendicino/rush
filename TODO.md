@@ -59,7 +59,7 @@ Reference implementation: `~/projects/testsh/src`. Tick items as they land.
 
 ## 8. Variable substitution
 - [x] `$NAME` / `${NAME}` → shell var value, empty if unset (`Executor::parameter`), also inside double quotes
-- [x] Substitution in program name, arguments, `VAR=x` values and redirection targets (`Executor::expand_fields`, `expand_text`, `expand_redirects`)
+- [x] Substitution in program name, arguments, `VAR=x` values and redirection targets (`expansion::fields`, `text`, `target`; `Executor::expand_command`, `expand_redirects`)
 - [x] Special and positional parameters (`$?` `$$` `$!` `$#` `$@` `$*` `$-` `$0`–`$9`, `${10}`; `Parameter`, `Executor::parameter`); `"$@"` and unquoted `$@`/`$*` give a field per parameter, `"$*"` joins with the first character of `IFS`; an unquoted expansion that gives nothing removes its field (`cmd $EMPTY`), a target that isn't one field is an ambiguous redirect
 - [x] `${...}` operators (§2.6.2): `${#x}`, `${x-w}` `${x:-w}`, `${x=w}` `${x:=w}`, `${x?w}` `${x:?w}`, `${x+w}` `${x:+w}`, `${x%p}` `${x%%p}` `${x#p}` `${x##p}`; the word inside the braces is parsed like any word (`${x:-$(echo })}`, nested `${...}`); expansion errors (`ExpansionError`) exit a non-interactive shell
 - [ ] The pattern operators on `$@`/`$*` apply to the joined value, not to each parameter
@@ -108,7 +108,7 @@ The detailed plan and the per-built-in checklist are in `BUILTINS.md`; this sect
 - [x] `for` parsed (`ForClause`: `for_clause`, `name` (rule 5), `in`, `wordlist`, `sequential_sep`, `do_group`), printed back by `Display`
 - [x] `while`/`until` parsed (`WhileClause`/`UntilClause { condition, body }`, the body from `do_group`), printed back by `Display`
 - [x] `case` parsed (`CaseClause { word, items }`, `CaseItem { patterns, body }`; rule 4 in `case_item_ns`, only without `(`), printed back by `Display`
-- [ ] Running `case` (`compound_body` only says "not implemented yet"): expand the word (no field splitting: `expand_text`), match each pattern in order with `pattern::Pattern` (quoted characters match themselves, `Executor::expand_pattern`), run the body of the first match; the status is the body's, 0 when nothing matched or the body is empty
+- [ ] Running `case` (`compound_body` only says "not implemented yet"): expand the word (no field splitting: `expansion::text`), match each pattern in order (`expansion::pattern`: quoted characters match themselves), run the body of the first match; the status is the body's, 0 when nothing matched or the body is empty
 - [x] Running `for` (`Executor::for_clause`), with `break`/`continue` (`ExecStatus::Jump(LoopControl)`, `Executor::jump`, `LoopGuard` for `loop_depth`); Ctrl-C stops the loop and, like in dash and bash, a sequential list
 - [x] Running `while`/`until` (`Executor::while_clause`/`until_clause` → `condition_loop`): the body runs while the condition succeeds (fails for `until`), the status is the body's last one, 0 when it never ran; `loop_step` (shared with `for_clause`) takes a `break`/`continue` after the body or in the condition (the loop is entered before it; `continue` there runs the condition again), Ctrl-C stops the loop. A `break` in the condition gives 0 like bash (dash keeps the last body status)
 - [ ] Ctrl-Z in a loop: today only the command stops and the loop goes on (bash leaves the loop)
