@@ -169,13 +169,6 @@ fn loop_step(status: ExecStatus) -> LoopStep {
     }
 }
 
-/// A compound command that is parsed but not run yet: reported like the
-/// built-in stubs, status 1.
-fn not_implemented(name: &str) -> ExecStatus {
-    eprintln!("rush: {name}: not implemented yet");
-    ExecStatus::FAILURE
-}
-
 /// Report a command that could not be spawned. The status follows other shells:
 /// 127 when the program does not exist, 126 when it cannot be executed.
 fn spawn_failure(program: &str, err: &io::Error) -> ExecStatus {
@@ -1379,8 +1372,7 @@ impl Executor {
             CompoundCommand::Subshell(subshell) => self.list(&subshell.seq_list),
             CompoundCommand::If(clause) => self.if_clause(clause),
             CompoundCommand::For(clause) => self.for_clause(clause),
-            // TODO: run it (TODO.md).
-            CompoundCommand::Case(_) => not_implemented("case"),
+            CompoundCommand::Case(clause) => self.case_clause(clause),
             CompoundCommand::While(clause) => self.while_clause(clause),
             CompoundCommand::Until(clause) => self.until_clause(clause),
         }
@@ -1461,6 +1453,42 @@ impl Executor {
         }
 
         status
+    }
+
+    /// `case word in pattern) body;; ... esac` (§2.9.4.3): the word is
+    /// expanded without field splitting, then each pattern in order; the body
+    /// of the first one that matches runs. The status is the body's, 0 when no
+    /// pattern matched or the body is empty.
+    fn case_clause(&mut self, clause: &CaseClause) -> ExecStatus {
+        let word = match expansion::text(&clause.word, self) {
+            Ok(word) => word,
+            // TODO: handled by the application's error handler (TODO.md §10).
+            Err(e) => return Self::fail(e, self.exits(false)),
+        };
+
+        for item in &clause.items {
+            for pattern in &item.patterns {
+                // Expanded only until one matches, like dash and bash: a
+                // `$(...)` in a later pattern doesn't run.
+                let pattern = match expansion::pattern(pattern, self) {
+                    Ok(pattern) => pattern,
+                    // TODO: handled by the application's error handler
+                    // (TODO.md §10).
+                    Err(e) => return Self::fail(e, self.exits(false)),
+                };
+
+                if !pattern.matches(&word) {
+                    continue;
+                }
+
+                return match &item.body {
+                    Some(body) => self.list(body),
+                    None => ExecStatus::SUCCESS,
+                };
+            }
+        }
+
+        ExecStatus::SUCCESS
     }
 
     /// `while condition; do body; done` (§2.9.4.4): the body runs as long as

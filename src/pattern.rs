@@ -1,5 +1,5 @@
 //! Pattern matching notation (POSIX §2.13.1): `*`, `?`, bracket expressions
-//! and `\` quoting. For the `${x%pattern}` family now; `case` and pathname
+//! and `\` quoting. For the `${x%pattern}` family and `case`; pathname
 //! expansion later.
 //!
 //! The pattern is text in which a quoted character is written with a `\`

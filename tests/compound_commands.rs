@@ -293,11 +293,123 @@ fn a_while_without_do_is_a_syntax_error() {
 }
 
 #[test]
-fn a_case_is_not_implemented_yet() {
-    let output = run_shell("case x in x) echo y;; esac\necho status $?\n");
+fn case_runs_the_first_matching_item() {
+    let output = run_shell(
+        "case b in a) echo A;; b|c) echo BC;; *) echo star;; esac\n\
+         case z in a) echo A;; (b|c) echo BC;; *) echo star; esac\n",
+    );
 
-    assert!(stderr(&output).contains("rush: case: not implemented yet"));
-    assert_eq!(stdout(&output), "status 1\n");
+    assert_eq!(stdout(&output), "BC\nstar\n");
+}
+
+#[test]
+fn case_spans_lines_inside_eval() {
+    let output =
+        run_shell("eval \"$(printf 'case z in\\na) echo A;;\\n*) echo star\\nesac')\"\n");
+
+    assert_eq!(stdout(&output), "star\n");
+}
+
+#[test]
+fn case_patterns_are_patterns() {
+    let output = run_shell(
+        "for w in abc a bx 'a*'; do \
+         case $w in ?) echo $w one;; [a-c]x) echo $w bracket;; a*) echo $w star;; esac; \
+         done\n",
+    );
+
+    assert_eq!(stdout(&output), "abc star\na one\nbx bracket\na* star\n");
+}
+
+#[test]
+fn quoted_pattern_characters_match_themselves() {
+    let output = run_shell(
+        "case ab in \"a*\") echo quoted;; *) echo no;; esac\n\
+         case 'a*' in \"a*\") echo quoted;; esac\n\
+         case 'a*' in a\\*) echo escaped;; esac\n\
+         p='*'\n\
+         case x in \"$p\") echo quoted;; $p) echo unquoted;; esac\n",
+    );
+
+    assert_eq!(stdout(&output), "no\nquoted\nescaped\nunquoted\n");
+}
+
+#[test]
+fn the_case_word_is_not_split() {
+    let output = run_shell("x='a  b'; case $x in 'a  b') echo yes;; *) echo no;; esac\n");
+
+    assert_eq!(stdout(&output), "yes\n");
+}
+
+#[test]
+fn case_status() {
+    let output = run_shell(
+        "false; case a in b) echo b;; esac; echo $?\n\
+         false; case a in a) ;; esac; echo $?\n\
+         case a in a) false;; esac; echo $?\n\
+         case a in a) sh -c 'exit 3';; esac; echo $?\n",
+    );
+
+    assert_eq!(stdout(&output), "0\n0\n1\n3\n");
+}
+
+#[test]
+fn patterns_after_the_match_are_not_expanded() {
+    let output = run_shell(
+        "case a in a) echo hit;; $(echo bad >&2)) ;; ${x=1}) ;; esac\n\
+         echo x=${x-unset}\n",
+    );
+
+    assert_eq!(stdout(&output), "hit\nx=unset\n");
+    assert!(!stderr(&output).contains("bad\n"));
+}
+
+#[test]
+fn case_runs_in_the_shell() {
+    let output = run_shell("case a in a) x=1;; esac\necho $x\n");
+
+    assert_eq!(stdout(&output), "1\n");
+}
+
+#[test]
+fn case_in_a_pipeline_and_redirected() {
+    let dir = test_dir("case_in_a_pipeline_and_redirected");
+    let output = run_shell_in(
+        "case a in a) echo a; x=1;; esac | tr a-z A-Z\n\
+         echo x=$x\n\
+         case b in b) echo b;; esac >f\ncat f\n",
+        &dir,
+    );
+
+    assert_eq!(stdout(&output), "A\nx=\nb\n");
+}
+
+#[test]
+fn break_inside_case_leaves_the_loop() {
+    let output = run_shell(
+        "for i in 1 2 3; do case $i in 2) break;; esac; echo $i; done\n\
+         for i in 1 2 3; do case $i in 2) continue;; esac; echo $i; done\n",
+    );
+
+    assert_eq!(stdout(&output), "1\n1\n3\n");
+}
+
+#[test]
+fn an_expansion_error_in_case_exits_a_script() {
+    let output = run_shell("case ${u?boom} in *) echo in;; esac\necho after\n");
+
+    assert!(stderr(&output).contains("rush: u: boom"));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn an_expansion_error_in_a_pattern_exits_a_script() {
+    let output = run_shell("case a in ${u?boom}) echo in;; esac\necho after\n");
+
+    assert!(stderr(&output).contains("rush: u: boom"));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]

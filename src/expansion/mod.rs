@@ -25,7 +25,7 @@
 //! | [`fields`]  | command words (§2.9.1), the words of `for` (§2.9.4.2)     | by `IFS`        | the fields             |
 //! | [`text`]    | assignment values (§2.9.1), the word of `${x=w}`/`${x?w}` | no              | one text               |
 //! | [`target`]  | redirection words (§2.7)                                  | no (like dash)  | one field, or `None`   |
-//! | [`pattern`] | `${x%p}` and the like (§2.6.2), `case` patterns (TODO)    | no              | a [`Pattern`]          |
+//! | [`pattern`] | `${x%p}` and the like (§2.6.2), `case` patterns (§2.9.4.3)| no              | a [`Pattern`]          |
 
 mod fields;
 mod ifs;
