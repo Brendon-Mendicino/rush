@@ -17,7 +17,8 @@ use crate::builtin::{Builtin, BuiltinResult, Status, check_name};
 /// longer exported. A readonly variable can't be unset. Unsetting a variable
 /// that is not set is not an error.
 ///
-/// With -f, NAME is a function instead, and with -v a variable (the default).
+/// With -f, NAME is a function instead, and with -v a variable (the default:
+/// a function is not unset without -f).
 ///
 /// Exit status:
 ///   0   success
@@ -40,14 +41,16 @@ pub fn unset(bi: &mut Builtin) -> BuiltinResult {
 
     // The first error stops: a special built-in's error exits a script anyway.
     for name in &args.names {
-        check_name(name)?;
-
+        // A function that doesn't exist is not an error either.
         if args.functions {
-            // TODO: remove the function once there are functions. Until then
-            // there is none to unset, which is not an error.
+            bi.shell.functions.remove(name);
             continue;
         }
 
+        // Without -f or -v only a variable is unset, like dash. POSIX leaves it
+        // open whether a function of that name goes too when there is no such
+        // variable (bash unsets it).
+        check_name(name)?;
         bi.shell.env.unset(name)?;
     }
 

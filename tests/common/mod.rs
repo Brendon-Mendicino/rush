@@ -30,12 +30,12 @@ pub fn run(mut command: Command, input: &str) -> Output {
     let mut child = command.spawn().expect("failed to start the shell");
 
     // Dropping stdin closes it: the shell sees EOF and terminates.
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // A shell that exits without reading its input (a bad command line, `-c`)
+    // closes the pipe: not an error.
+    let written = child.stdin.take().unwrap().write_all(input.as_bytes());
+    if let Err(e) = written {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
 
     child.wait_with_output().unwrap()
 }

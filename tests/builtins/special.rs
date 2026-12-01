@@ -71,7 +71,7 @@ fn a_special_redirection_error_exits_a_non_interactive_shell() {
     let output = run_shell_in(": <missing\necho after\n", &dir);
 
     assert_eq!(stdout(&output), "");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -104,14 +104,6 @@ fn only_the_pipeline_command_exits() {
 
     let output = run_shell_in(": <missing | cat\necho after\n", &dir);
 
-    assert_eq!(stdout(&output), "after\n");
-}
-
-#[test]
-fn a_stub_does_not_exit() {
-    let output = run_shell("trap\necho after\n");
-
-    assert!(stderr(&output).contains("rush: trap: not implemented yet"));
     assert_eq!(stdout(&output), "after\n");
 }
 

@@ -10,7 +10,7 @@ use clap::Parser;
 
 use crate::{
     builtin::{Builtin, BuiltinResult, ENDL, Status, find_job, parse_job_id},
-    job::{JobId, JobState},
+    job::{JobExit, JobId, JobState},
     waiter::{WaitResult, Waiter},
 };
 
@@ -36,7 +36,7 @@ pub(super) struct Args {
 pub fn fg(bi: &mut Builtin) -> BuiltinResult {
     let args: Args = bi.parse()?;
 
-    if !bi.shell.is_interactive {
+    if !bi.shell.job_control() {
         return Err("no job control".into());
     }
 
@@ -59,13 +59,16 @@ pub fn fg(bi: &mut Builtin) -> BuiltinResult {
     bi.stdout.flush()?;
 
     match Waiter::new(bi.shell).fg(entry.job)? {
-        WaitResult::Completed(exit) => Ok(Status::Exited(exit.code())),
+        // Like a foreground job: the lists and loops around `fg` stop when
+        // a signal killed it (SIGINT).
+        WaitResult::Completed(JobExit::Exited(code)) => Ok(Status::Exited(code)),
+        WaitResult::Completed(JobExit::Signaled(sig)) => Ok(Status::Signaled(sig)),
         WaitResult::Stopped { job, sig_stop } => {
             bi.jobs.restore(number, job, entry.command);
             if let Some(line) = bi.jobs.report().line(number, false) {
                 write!(bi.stderr, "{line}{ENDL}")?;
             }
-            Ok(Status::Exited(128 + sig_stop as i32))
+            Ok(Status::Stopped(sig_stop))
         }
     }
 }

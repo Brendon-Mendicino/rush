@@ -49,8 +49,7 @@ fn numbers_start_again_once_every_job_is_reported() {
 
 #[test]
 fn selects_jobs_by_id() {
-    // `?` is not a word character of the tokenizer yet: quoted.
-    let output = run_shell("sleep 0.3 &\nsleep 0.4 &\njobs %1 '%?0.4' %-\n");
+    let output = run_shell("sleep 0.3 &\nsleep 0.4 &\njobs %1 %?0.4 %-\n");
 
     assert_eq!(
         stdout(&output),
@@ -111,4 +110,27 @@ fn the_shell_does_not_announce_background_jobs() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn l_lists_the_other_processes_of_a_stopped_pipeline() {
+    use crate::common::pty::InteractiveShell;
+
+    let mut sh = InteractiveShell::spawn();
+    sh.send("sleep 30 | sleep 31\n");
+    sh.wait_foreground_job("sleep");
+    sh.send("\x1a");
+    sh.stderr
+        .expect("[1] + Stopped (SIGTSTP) sleep 30 | sleep 31\n");
+    sh.expect_prompt();
+
+    sh.send("jobs -l; echo end\n");
+    let out = sh.stdout.expect("end\r\n");
+    let lines: Vec<&str> = out.lines().collect();
+
+    // The leader on the job line, the other process alone on the next one.
+    assert_eq!(lines.len(), 3, "{out:?}");
+    let leader: i32 = lines[0].split(' ').nth(2).unwrap().parse().expect(&out);
+    let other: i32 = lines[1].trim().parse().expect(&out);
+    assert_ne!(leader, other, "{out:?}");
 }

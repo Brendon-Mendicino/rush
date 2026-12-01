@@ -100,15 +100,41 @@ pub struct InteractiveShell {
 }
 
 impl InteractiveShell {
-    /// Start the shell on a fresh pty and wait for its first prompt.
+    /// Start the shell on a fresh pty, forced interactive with `-i`, and wait
+    /// for its first prompt.
     pub fn spawn() -> Self {
+        Self::spawn_with(&["-i"])
+    }
+
+    /// Start the shell on a fresh pty, forced interactive with `-i` and with
+    /// these other arguments, and wait for its first prompt.
+    pub fn spawn_args(args: &[&str]) -> Self {
+        let mut all = vec!["-i"];
+        all.extend_from_slice(args);
+        Self::spawn_with(&all)
+    }
+
+    /// Start the shell with `args` on a fresh pty and wait for its first prompt.
+    fn spawn_with(args: &[&str]) -> Self {
+        let mut shell = Self::start(args);
+        shell.expect_prompt();
+        shell
+    }
+
+    /// Start the shell with `args` on a fresh pty. Without `-i` it is
+    /// interactive only when stdin and stderr are terminals, and stderr is
+    /// not.
+    pub fn start(args: &[&str]) -> Self {
         let (master, slave) = open_pty();
 
-        // stdin and stdout on the slave make the shell interactive (`isatty(0)`).
-        // stderr stays a pipe: the syntax tree dumps and the job messages
-        // ("stopped by SIGTSTP", ...) don't mix with what the commands print.
+        // stdin and stdout on the slave, and `-i`: the shell is interactive
+        // (stdin is a terminal, so it has job control). stderr stays a pipe,
+        // which alone would make a shell without `-i` non-interactive: the syntax
+        // tree dumps and the job messages ("stopped by SIGTSTP", ...) don't mix
+        // with what the commands print.
         let mut command = Command::new(env!("CARGO_BIN_EXE_rush"));
         command
+            .args(args)
             .stdin(slave.try_clone().unwrap())
             .stdout(slave)
             .stderr(Stdio::piped());
@@ -145,14 +171,12 @@ impl InteractiveShell {
         let stderr = Captured::new(child.stderr.take().unwrap());
         let stdout = Captured::new(master.try_clone().unwrap());
 
-        let mut shell = Self {
+        Self {
             child,
             master,
             stdout,
             stderr,
-        };
-        shell.expect_prompt();
-        shell
+        }
     }
 
     pub fn pid(&self) -> i32 {

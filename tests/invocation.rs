@@ -121,15 +121,178 @@ fn bad_invocations_print_the_usage() {
 }
 
 #[test]
-fn options_can_only_stay_as_they_are() {
-    let output = rush(&["-e", "-c", "echo not run"], "", tmp());
-    assert!(stderr(&output).contains("rush: -e: not implemented yet"));
-    assert_eq!(stdout(&output), "");
+fn turning_options_off_that_are_off_is_fine() {
+    let output = rush(&["+eu", "+o", "vi", "-c", "echo run"], "", tmp());
+
+    assert_eq!(stdout(&output), "run\n");
+}
+
+#[test]
+fn a_script_with_commands_over_lines() {
+    let dir = test_dir("a_script_with_commands_over_lines");
+    fs::write(
+        dir.join("script"),
+        "if [ x ] || true\nthen\n  echo \"multi\nline\"\nfi\nfor a in 1 2\ndo echo $a\ndone\n",
+    )
+    .unwrap();
+
+    let output = rush(&["script"], "", &dir);
+
+    assert_eq!(stdout(&output), "multi\nline\n1\n2\n");
+}
+
+#[test]
+fn an_incomplete_script_or_c_string_is_an_unexpected_end() {
+    let dir = test_dir("an_incomplete_script_or_c_string");
+    fs::write(dir.join("script"), "echo a\nif true\nthen\n").unwrap();
+
+    let output = rush(&["script"], "", &dir);
+    assert_eq!(stdout(&output), "a\n");
+    assert!(stderr(&output).contains("rush: syntax error: unexpected end of file"));
     assert_eq!(output.status.code(), Some(2));
 
-    let output = rush(&["+e", "-o", "vi", "-c", "echo not run"], "", tmp());
-    assert!(stderr(&output).contains("rush: -o vi: not implemented yet"));
+    let output = rush(&["-c", "if true; then echo x"], "", &dir);
+    assert!(stderr(&output).contains("rush: syntax error: unexpected end of file"));
+    assert_eq!(output.status.code(), Some(2));
+}
 
-    let output = rush(&["+eu", "+o", "vi", "-c", "echo run"], "", tmp());
-    assert_eq!(stdout(&output), "run\n");
+#[test]
+fn e_exits_on_a_failed_command() {
+    let output = rush(&["-e", "-c", "echo a; false; echo b"], "", tmp());
+
+    assert_eq!(stdout(&output), "a\n");
+    assert_eq!(output.status.code(), Some(1));
+
+    // Off again, by letter and by name.
+    let output = rush(&["-e", "+e", "-c", "false; echo b"], "", tmp());
+    assert_eq!(stdout(&output), "b\n");
+    let output = rush(&["-o", "errexit", "-c", "false; echo b"], "", tmp());
+    assert_eq!(stdout(&output), "");
+    let output = rush(
+        &["-eo", "errexit", "+o", "errexit", "-c", "false; echo b"],
+        "",
+        tmp(),
+    );
+    assert_eq!(stdout(&output), "b\n");
+}
+
+#[test]
+fn x_traces_the_commands() {
+    let output = rush(&["-x", "-c", "x='a b'; echo $x"], "", tmp());
+
+    assert_eq!(stdout(&output), "a b\n");
+    assert!(
+        stderr(&output).contains("+ x='a b'\n+ echo a b\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn n_parses_without_running() {
+    let output = rush(&["-n", "-c", "echo no"], "", tmp());
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(0));
+
+    let output = rush(&["-n", "-c", "echo (("], "", tmp());
+    assert_eq!(output.status.code(), Some(2));
+
+    let output = rush(&["-n"], "echo no\n", tmp());
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn u_makes_an_unset_parameter_an_error() {
+    let output = rush(&["-u", "-c", "echo $nope; echo after"], "", tmp());
+
+    assert_eq!(stdout(&output), "");
+    assert!(stderr(&output).contains("rush: nope: parameter not set"));
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn v_echoes_the_input() {
+    let output = rush(&["-v", "-c", "echo a"], "", tmp());
+    assert!(
+        stderr(&output).starts_with("echo a\n"),
+        "{}",
+        stderr(&output)
+    );
+
+    let output = rush(&["-v"], "echo one\necho two\n", tmp());
+    let err = stderr(&output);
+    assert!(
+        err.contains("echo one\n") && err.contains("echo two\n"),
+        "{err}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn f_C_and_a_apply_to_the_script() {
+    let dir = test_dir("invocation_f_C_a");
+    fs::write(dir.join("a.txt"), "").unwrap();
+    fs::write(
+        dir.join("script"),
+        "echo *.txt\necho x > a.txt || echo refused\nV=1\nsh -c 'echo [$V]'\n",
+    )
+    .unwrap();
+
+    let output = rush(&["-fCa", "script"], "", &dir);
+
+    assert_eq!(stdout(&output), "*.txt\nrefused\n[1]\n");
+}
+
+#[test]
+fn the_options_are_in_dollar_hyphen() {
+    let output = rush(&["-eu", "-o", "noglob", "-c", "echo $-"], "", tmp());
+    assert_eq!(stdout(&output), "efu\n");
+
+    let output = rush(&["-c", "echo [$-]"], "", tmp());
+    assert_eq!(stdout(&output), "[]\n");
+}
+
+#[test]
+fn i_makes_the_shell_interactive() {
+    // Not a terminal, still interactive: it shows in `$-` and the shell
+    // prompts. No job control without a terminal.
+    let output = rush(&["-i", "-c", "echo $-"], "", tmp());
+    assert_eq!(stdout(&output), "i\n");
+
+    let output = rush(&["-i"], "echo $-\n", tmp());
+    assert!(stdout(&output).contains("$ "), "{}", stdout(&output));
+    assert!(stdout(&output).contains("i\n"), "{}", stdout(&output));
+
+    // Without it the shell is not interactive when its input is not a terminal.
+    let output = rush(&[], "echo [$-]\n", tmp());
+    assert_eq!(stdout(&output), "[]\n");
+}
+
+#[test]
+fn m_without_a_terminal_warns_and_goes_on() {
+    let output = rush(&["-m", "-c", "echo [$-]"], "", tmp());
+
+    assert!(stderr(&output).contains("can't access tty; job control turned off"));
+    assert_eq!(stdout(&output), "[]\n");
+}
+
+#[test]
+fn h_b_and_the_long_only_options_are_accepted() {
+    let output = rush(
+        &[
+            "-hb",
+            "-o",
+            "ignoreeof",
+            "-o",
+            "nolog",
+            "-o",
+            "vi",
+            "-c",
+            "echo $-",
+        ],
+        "",
+        tmp(),
+    );
+
+    assert_eq!(stdout(&output), "bh\n");
 }

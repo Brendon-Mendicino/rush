@@ -102,16 +102,17 @@ fn ctrl_c_stops_an_or_list() {
 }
 
 #[test]
-fn ctrl_z_counts_as_a_failure() {
+fn ctrl_z_stops_the_whole_and_or_list() {
     let mut sh = InteractiveShell::spawn();
 
     sh.send("sleep 30 && echo and-rhs || echo or-rhs\n");
     let pgid = sh.wait_foreground_job("sleep");
     sh.send("\x1a");
 
+    // Like bash: a stopped job ends the list, neither side runs.
     let output = sh.expect_prompt();
     assert!(!output.contains("and-rhs"), "{output:?}");
-    assert!(output.contains("or-rhs"), "{output:?}");
+    assert!(!output.contains("or-rhs"), "{output:?}");
 
     unsafe { libc::kill(-pgid, libc::SIGKILL) };
 }

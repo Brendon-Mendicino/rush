@@ -1,26 +1,65 @@
-//! Step 1 of the expansions of a word (§2.6): the parameters and the command
-//! substitutions, each part of the word in order, into an [`ExpandedWord`].
-//! The shell is read through the host; a command substitution is run by it
-//! ([`Host::run`]).
+//! Step 1 of the expansions of a word (§2.6): the tilde prefixes, the
+//! parameters, the command substitutions and the arithmetic, each part of the
+//! word in order, into an [`ExpandedWord`]. The shell is read through the
+//! host; a command substitution is run by it ([`Host::run`]).
 
 use super::{
-    ExpandedWord, ExpansionError, Host, parameter,
+    ExpandedWord, ExpansionError, Host, arithmetic, parameter,
     substitution::{self, Substitution, backquoted_program},
 };
 use crate::{
-    syntax::{Word, WordPart},
-    tokenizer::TokenType,
+    nix,
+    syntax::{Arithmetic, Word, WordPart, is_valid_name},
+    tokenizer::{Token, TokenType},
 };
 
-/// Step 1 of the expansions of `word`; `quoted` inside double quotes.
+/// Where a tilde prefix (§2.6.1) is recognized in a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tilde {
+    /// Nowhere: inside double quotes, a here-document.
+    No,
+    /// At the start of the word.
+    Word,
+    /// At the start of the word and after each unquoted `:` (§2.6.1, the
+    /// value of an assignment: `PATH=~/a:~/b`).
+    Assignment,
+    /// Like `Assignment` for the value of a `name=value` word, which is not
+    /// an assignment but is treated as one (the arguments of `export` and
+    /// `readonly`, like dash): the value starts after the `=`.
+    Declaration,
+}
+
+/// Step 1 of the expansions of `word`; `quoted` inside double quotes. The tilde
+/// prefix of the word is expanded unless it is quoted.
 pub(super) fn expand(
     word: &Word,
     quoted: bool,
     host: &mut dyn Host,
 ) -> Result<ExpandedWord, ExpansionError> {
+    let tilde = if quoted { Tilde::No } else { Tilde::Word };
+    expand_with(word, quoted, tilde, host)
+}
+
+/// Step 1 of the expansions of `word`, with the tilde prefixes `tilde` says.
+pub(super) fn expand_with(
+    word: &Word,
+    quoted: bool,
+    tilde: Tilde,
+    host: &mut dyn Host,
+) -> Result<ExpandedWord, ExpansionError> {
+    let last = word.parts.len().saturating_sub(1);
+
     word.parts
         .iter()
-        .map(|part| expand_part(part, quoted, host))
+        .enumerate()
+        .map(|(i, part)| match part {
+            WordPart::Literal(token)
+                if tilde != Tilde::No && token.t_type == TokenType::Literal =>
+            {
+                Ok(literal(token, tilde, i == 0, i == last, host))
+            }
+            part => expand_part(part, quoted, host),
+        })
         .collect()
 }
 
@@ -30,10 +69,45 @@ pub(super) fn expand(
 /// expansions give stays a pattern (`p='*'; ${x#$p}`).
 pub(super) fn pattern(word: &Word, host: &mut dyn Host) -> Result<String, ExpansionError> {
     let mut pattern = String::new();
-    for part in &word.parts {
-        pattern_part(part, false, &mut pattern, host)?;
+    let last = word.parts.len().saturating_sub(1);
+
+    for (i, part) in word.parts.iter().enumerate() {
+        match part {
+            // A tilde prefix at the start of the word (`${x#~}`) is quoted
+            // text for the pattern: what it gives matches itself.
+            WordPart::Literal(token) if i == 0 && is_pattern_text(token) => {
+                for segment in tilde_segments(token.value, Tilde::Word, true, last == 0, host) {
+                    match segment {
+                        Segment::Text(text) => pattern.push_str(text),
+                        Segment::Home(home) => escape_pattern(&home, &mut pattern),
+                    }
+                }
+            }
+            part => pattern_part(part, false, &mut pattern, host)?,
+        }
     }
     Ok(pattern)
+}
+
+/// Whether `word` is a `name=value` word: its first part is unquoted text
+/// that starts with a valid name and `=`. The arguments of `export` and
+/// `readonly` that are one are not split.
+pub(super) fn is_declaration(word: &Word) -> bool {
+    match word.parts.first() {
+        Some(WordPart::Literal(token)) if token.t_type == TokenType::Literal => token
+            .value
+            .split_once('=')
+            .is_some_and(|(name, _)| is_valid_name(name)),
+        _ => false,
+    }
+}
+
+/// Text of a pattern word that is not quoted: as written outside quotes, or
+/// the text of the word of a `${...}` inside double quotes, where the pattern
+/// is still one (`"${x#*.}"`, like dash and bash; only quotes in the word make
+/// characters literal).
+fn is_pattern_text(token: &Token) -> bool {
+    matches!(token.t_type, TokenType::Literal | TokenType::ParamDqText)
 }
 
 fn expand_part(
@@ -45,6 +119,9 @@ fn expand_part(
 
     match part {
         // The token type says which escapes apply (`Literal` or `DqText`).
+        WordPart::Literal(token) if !quoted && token.t_type == TokenType::Literal => {
+            expanded.push_literal(token.value)
+        }
         WordPart::Literal(token) => expanded.push_text(token.text(), quoted),
         WordPart::SingleQuoted(texts) => {
             let text: String = texts.iter().map(|token| token.value).collect();
@@ -55,6 +132,10 @@ fn expand_part(
         WordPart::CmdSub(cmdsub) => {
             let output = substitute(Substitution::List(cmdsub), host);
             expanded.push_result(output, quoted);
+        }
+        WordPart::Arith(arith) => {
+            let value = arithmetic(arith, host)?;
+            expanded.push_result(value.to_string(), quoted);
         }
         WordPart::Backquoted(token) => {
             let program = backquoted_program(token.value, quoted);
@@ -88,7 +169,7 @@ fn pattern_part(
     host: &mut dyn Host,
 ) -> Result<(), ExpansionError> {
     match part {
-        WordPart::Literal(token) if !quoted && token.t_type == TokenType::Literal => {
+        WordPart::Literal(token) if !quoted && is_pattern_text(token) => {
             pattern.push_str(token.value);
         }
         WordPart::DoubleQuoted(parts) => {
@@ -100,18 +181,150 @@ fn pattern_part(
             let text = expand_part(part, quoted, host)?.into_text();
 
             if quoted || matches!(part, WordPart::SingleQuoted(_) | WordPart::Literal(_)) {
-                for c in text.chars() {
-                    if matches!(c, '*' | '?' | '[' | '\\') {
-                        pattern.push('\\');
-                    }
-                    pattern.push(c);
-                }
+                escape_pattern(&text, pattern);
             } else {
                 pattern.push_str(&text);
             }
         }
     }
     Ok(())
+}
+
+/// `text` in a pattern, matching itself.
+fn escape_pattern(text: &str, pattern: &mut String) {
+    for c in text.chars() {
+        if matches!(c, '*' | '?' | '[' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+}
+
+/// The value of an arithmetic expansion (§2.6.4): its expression is expanded
+/// like a here-document body (parameters, command substitutions, nested
+/// arithmetic), then evaluated.
+fn arithmetic(arith: &Arithmetic, host: &mut dyn Host) -> Result<i64, ExpansionError> {
+    let expression: ExpandedWord = arith
+        .parts
+        .iter()
+        .map(|part| expand_part(part, true, host))
+        .collect::<Result<_, _>>()?;
+
+    arithmetic::evaluate(&expression.into_text(), host)
+}
+
+/// Unquoted text of a word, with its tilde prefixes expanded (see
+/// [`tilde_segments`]); what they give counts as quoted: no field splitting,
+/// no pathname expansion.
+fn literal(token: &Token, tilde: Tilde, first: bool, last: bool, host: &dyn Host) -> ExpandedWord {
+    let mut expanded = ExpandedWord::default();
+
+    for segment in tilde_segments(token.value, tilde, first, last, host) {
+        match segment {
+            Segment::Text(text) => expanded.push_literal(text),
+            Segment::Home(home) => expanded.push_text(home, true),
+        }
+    }
+
+    expanded
+}
+
+/// A piece of the unquoted text of a word.
+enum Segment<'t> {
+    /// Text as written, escapes included.
+    Text(&'t str),
+    /// What a tilde prefix gave (never empty: an empty `HOME` leaves nothing,
+    /// not even an empty field).
+    Home(String),
+}
+
+/// The tilde prefixes (§2.6.1) of the unquoted text `value`: `~` or `~login`
+/// up to the first unquoted `/`, at the start of the word (`first`) and, for an
+/// assignment, after each unquoted `:`. The prefix has to end in this part
+/// (`last` when no part follows): a `~` followed by a quote or an expansion
+/// (`~$x`, `~"a"`) is not a prefix. `~` is `$HOME` (left as it is when `HOME`
+/// is unset, like dash), `~login` the home directory of that user (as it is
+/// when there is none: so `~+` and `~-`, which are not POSIX, stay, like in
+/// dash, and `~root:x` too, outside an assignment).
+fn tilde_segments<'t>(
+    value: &'t str,
+    tilde: Tilde,
+    first: bool,
+    last: bool,
+    host: &dyn Host,
+) -> Vec<Segment<'t>> {
+    let bytes = value.as_bytes();
+    let mut segments = Vec::new();
+
+    // Where the text not given yet starts, and where the scan is.
+    let mut done = 0;
+    let mut i = 0;
+    let mut at_start = first && tilde != Tilde::No;
+
+    if tilde == Tilde::Declaration {
+        match value.find('=') {
+            Some(eq) if first && is_valid_name(&value[..eq]) => {
+                i = eq + 1;
+                at_start = true;
+            }
+            _ => at_start = false,
+        }
+    }
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                at_start = false;
+                i += 2;
+            }
+            b'~' if at_start => {
+                let ends = if tilde == Tilde::Word {
+                    &['/'][..]
+                } else {
+                    &['/', ':']
+                };
+                let end = value[i + 1..].find(ends).map(|n| i + 1 + n);
+                // Without a delimiter the prefix goes on in the next part.
+                let name = &value[i + 1..end.unwrap_or(value.len())];
+                let home = (!name.contains('\\') && (end.is_some() || last))
+                    .then(|| home_dir(name, host))
+                    .flatten();
+
+                at_start = false;
+                if let Some(home) = home {
+                    segments.push(Segment::Text(&value[done..i]));
+                    if !home.is_empty() {
+                        segments.push(Segment::Home(home));
+                    }
+                    i += 1 + name.len();
+                    done = i;
+                } else {
+                    i += 1;
+                }
+            }
+            b':' if tilde != Tilde::Word => {
+                at_start = true;
+                i += 1;
+            }
+            _ => {
+                at_start = false;
+                i += 1;
+            }
+        }
+    }
+
+    segments.push(Segment::Text(&value[done..]));
+    segments
+}
+
+/// The home directory a tilde prefix with the login `name` stands for: `HOME`
+/// when it is empty.
+fn home_dir(name: &str, host: &dyn Host) -> Option<String> {
+    if name.is_empty() {
+        host.shell().env.get("HOME").map(String::from)
+    } else {
+        nix::home_dir(name)
+    }
 }
 
 /// The output of a command substitution, run by the host.

@@ -313,3 +313,56 @@ fn a_valid_pwd_from_the_environment_is_kept() {
 
     assert_eq!(stdout(&output), format!("{}\n", dir.display()));
 }
+
+#[test]
+fn options_after_the_operand_are_operands() {
+    let dir = test_dir("cd_option_after_operand");
+    mkdir(dir.join("sub"));
+
+    let output = run_shell_in("cd sub -P\necho $?\npwd -P\n", &dir);
+
+    assert_eq!(stdout(&output), format!("2\n{}\n", real(&dir)));
+    assert!(stderr(&output).contains("rush: cd: too many arguments"));
+}
+
+#[test]
+fn an_invalid_option_is_a_usage_error() {
+    let dir = test_dir("cd_invalid_option");
+
+    let output = run_shell_in("cd -x\necho $?\n", &dir);
+
+    assert_eq!(stdout(&output), "2\n");
+    assert!(stderr(&output).contains("rush: cd: -x: invalid option"));
+    assert!(stderr(&output).contains("usage: cd [-L|-P] [directory]"));
+}
+
+#[test]
+fn grouped_options_and_the_last_one_wins() {
+    let dir = dir_with_symlink("cd_grouped_options");
+
+    let output = run_shell_in(
+        &format!(
+            "cd -PL link\npwd\ncd -LP {}\npwd\n",
+            dir.join("link").display()
+        ),
+        &dir,
+    );
+
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "{}\n{}\n",
+            dir.join("link").display(),
+            real(&dir.join("real/child"))
+        )
+    );
+}
+
+#[test]
+fn help_is_not_an_option_after_another_one() {
+    let dir = test_dir("cd_help_after_option");
+
+    let output = run_shell_in("cd -L --help\necho $?\n", &dir);
+
+    assert_eq!(stdout(&output), "2\n");
+}

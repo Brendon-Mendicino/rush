@@ -1,7 +1,7 @@
 //! The shell's own command line (`sh` in XCU):
 //!
 //! ```text
-//! rush [-abCefhmnuvx] [-o option]... [+abCefhmnuvx] [+o option]... [command_file [argument...]]
+//! rush [-abCefhimnuvx] [-o option]... [+abCefhmnuvx] [+o option]... [command_file [argument...]]
 //! rush -c [options] command_string [command_name [argument...]]
 //! rush -s [options] [argument...]
 //! ```
@@ -28,14 +28,16 @@ pub struct Invocation {
     pub name: String,
     /// `$1`, `$2`...
     pub positional: Vec<String>,
+    /// `-i`: the shell is interactive whatever its input is.
+    pub interactive: bool,
     /// The options to turn on (`-e`) or off (`+e`), in order.
     pub options: Vec<(ShellOption, bool)>,
 }
 
 // TODO: make this more descriptive, more like clap help messages
-pub const USAGE: &str = "usage: rush [-abCefhmnuvx] [-o option] [command_file [argument...]]
-       rush -c [-abCefhmnuvx] [-o option] command_string [command_name [argument...]]
-       rush -s [-abCefhmnuvx] [-o option] [argument...]";
+pub const USAGE: &str = "usage: rush [-abCefhimnuvx] [-o option] [command_file [argument...]]
+       rush -c [-abCefhimnuvx] [-o option] command_string [command_name [argument...]]
+       rush -s [-abCefhimnuvx] [-o option] [argument...]";
 
 impl Invocation {
     /// Parse the arguments, the program name first. The error is the message,
@@ -46,6 +48,7 @@ impl Invocation {
 
         let mut command = false;
         let mut stdin = false;
+        let mut interactive = false;
         let mut options = Vec::new();
 
         while let Some(arg) = args.next_if(|arg| is_option(arg)) {
@@ -59,7 +62,7 @@ impl Invocation {
                 match letter {
                     'c' if on => command = true,
                     's' if on => stdin = true,
-                    'i' => return Err(format!("{arg}: not implemented yet")),
+                    'i' if on => interactive = true,
                     'o' => {
                         let name = args.next().ok_or_else(|| {
                             format!("{}o: option requires an argument", &arg[..1])
@@ -101,6 +104,7 @@ impl Invocation {
             source,
             name,
             positional: operands,
+            interactive,
             options,
         })
     }
@@ -164,6 +168,13 @@ mod tests {
     }
 
     #[test]
+    fn i_forces_interactive() {
+        assert!(parse(&["-i"]).unwrap().interactive);
+        assert!(parse(&["-ie"]).unwrap().interactive);
+        assert!(!parse(&["-e"]).unwrap().interactive);
+    }
+
+    #[test]
     fn options_are_grouped_or_long() {
         let inv = parse(&["-ec", "+x", "-o", "vi", "+o", "nounset", "--", "cmd", "-n"]).unwrap();
         assert_eq!(inv.source, Source::Command("cmd".into()));
@@ -191,7 +202,7 @@ mod tests {
             parse(&["-o", "nope"]).unwrap_err(),
             "nope: invalid option name"
         );
-        assert!(parse(&["-i"]).is_err());
+        assert!(parse(&["+i"]).is_err());
         // `+c` is not `-c`.
         assert!(parse(&["+c", "x"]).is_err());
     }

@@ -91,3 +91,18 @@ fn a_shell_variable_expands_too() {
 
     assert_eq!(stdout(&output), "1\na b\n");
 }
+
+#[test]
+fn a_backquoted_command_spans_lines() {
+    let output = run_shell("echo `echo a\necho b` end\nx=\"`echo 1 \\\n2`\"; echo $x\n");
+
+    assert_eq!(stdout(&output), "a b end\n1 2\n");
+}
+
+#[test]
+fn an_unclosed_backquote_waits_for_more_then_fails() {
+    let output = run_shell("echo `echo a\n");
+
+    assert!(stderr(&output).contains("unexpected end of file"));
+    assert_eq!(output.status.code(), Some(2));
+}

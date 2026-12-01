@@ -8,8 +8,11 @@
 //! set +o
 //! ```
 //!
-//! The positional parameters and the listings work; the options are only
-//! state for now, so changing one is refused. Spec: §2.14 Special Built-In
+//! Every option is implemented (`Shell::set_option` and the places that read
+//! it: `-a` in `ShellEnv::assign`, `-C` in the redirections, `-e`, `-n`, `-v`,
+//! `-x` and `-b` in the executor, `-f` in `expansion::split_and_glob`, `-u` in
+//! `expansion::parameter`, `-m` in `Shell::job_control`; `-h`, `-o nolog`,
+//! `-o vi` are only state, `-o ignoreeof` is in the REPL). Spec: §2.14 Special Built-In
 //! Utilities in
 //! `docs/The Open Group Base Specifications Issue 7, 2018 edition_files/mindex.html`.
 
@@ -30,12 +33,11 @@ use crate::{
 ///
 /// -o alone prints the options and whether they are on; +o prints them as set
 /// commands that restore them. -x turns option x on and +x off, -o name and
-/// +o name the same by name. No option can be changed yet: they are not
-/// implemented, and a set that would change one changes nothing.
+/// +o name the same by name. A lone - turns off -x and -v.
 ///
 /// Exit status:
 ///   0   success
-///   1   an option can't be changed (not implemented yet)
+///   1   -m without a terminal: job control stays off
 ///   2   an invalid option
 #[derive(Debug, Parser)]
 #[command(
@@ -74,18 +76,15 @@ pub fn set(bi: &mut Builtin) -> BuiltinResult {
 
     let request = parse(&args[1..])?;
 
-    // Nothing changes when an option can't be (none can yet, unless it already
-    // is as asked): a script must not go on believing `-e` is on.
-    let refused: Vec<String> = request
-        .options
-        .iter()
-        .filter_map(|&(opt, on)| bi.shell.set_option(opt, on).err())
-        .collect();
-    if !refused.is_empty() {
-        for message in refused {
+    // In order (`set -o noglob +f`), the listings after them, so `set -e -o`
+    // shows `errexit on`. An option that can't be changed (`-m` without a
+    // terminal) is reported and makes the status 1, but the others go on.
+    let mut status = Status::SUCCESS;
+    for (opt, on) in request.options {
+        if let Err(message) = bi.shell.set_option(opt, on) {
             bi.report(message)?;
+            status = Status::FAILURE;
         }
-        return Ok(Status::FAILURE);
     }
 
     for on in request.listings {
@@ -96,7 +95,7 @@ pub fn set(bi: &mut Builtin) -> BuiltinResult {
         bi.shell.positional = positional;
     }
 
-    Ok(Status::SUCCESS)
+    Ok(status)
 }
 
 /// The arguments of `set`, after its name.
@@ -107,6 +106,10 @@ fn parse(args: &[&str]) -> Result<Request, Error> {
     while let Some(arg) = args.next() {
         // `--` and `-` end the options; the first operand starts the
         // positional parameters.
+        if arg == "-" {
+            request.options.push((ShellOption::Xtrace, false));
+            request.options.push((ShellOption::Verbose, false));
+        }
         if arg == "--" || arg == "-" {
             request.positional = Some(args.map(String::from).collect());
             break;
@@ -178,9 +181,11 @@ mod tests {
             Some(strings(&["-a"]))
         );
         assert_eq!(parse(&["--"]).unwrap().positional, Some(Vec::new()));
+        let request = parse(&["-", "x"]).unwrap();
+        assert_eq!(request.positional, Some(strings(&["x"])));
         assert_eq!(
-            parse(&["-", "x"]).unwrap().positional,
-            Some(strings(&["x"]))
+            request.options,
+            [(ShellOption::Xtrace, false), (ShellOption::Verbose, false)]
         );
         assert_eq!(parse(&["-e"]).unwrap().positional, None);
     }

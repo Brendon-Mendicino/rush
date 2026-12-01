@@ -9,10 +9,13 @@ use crate::{
     invocation::{Invocation, USAGE},
 };
 
+mod alias;
 mod builtin;
 mod cmd_runner;
+mod error;
 mod executor;
 mod expansion;
+mod history;
 mod invocation;
 mod job;
 mod nix;
@@ -26,7 +29,8 @@ fn main() {
     let invocation = match Invocation::parse(env::args()) {
         Ok(invocation) => invocation,
         Err(message) => {
-            eprintln!("rush: {message}\n{USAGE}");
+            crate::error::Error::from(message).eprint();
+            eprintln!("{USAGE}");
             process::exit(2);
         }
     };

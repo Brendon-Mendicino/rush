@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    fmt::{self, Display},
+    fmt::Display,
     io::{self, Read, Write},
     sync::LazyLock,
 };
@@ -10,7 +10,7 @@ use clap::{Arg, ArgAction, CommandFactory};
 use crate::{
     job::{JobId, JobTable},
     nix,
-    shell::{self, ReadonlyError, Shell, Value, VarAttr},
+    shell::{self, Shell, Value, VarAttr},
     syntax,
 };
 
@@ -52,12 +52,12 @@ mod umask;
 mod unalias;
 mod wait;
 
-// Not registered yet: until they are implemented the external utility found in
-// PATH is used, which already works for the common cases.
-#[allow(dead_code)]
 mod kill;
-#[allow(dead_code)]
-mod newgrp;
+
+pub mod lookup;
+
+// `newgrp` is not a built-in: it replaces the process, so the utility found in
+// PATH is the right one.
 
 #[cfg(windows)]
 const ENDL: &str = "\r\n";
@@ -77,15 +77,23 @@ pub struct Builtin<'stream, 'args, 'arg, 'shell, 'jobs> {
 
 /// How a built-in finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
-// `Exit`, `Return`, `Break` and `Continue` are not returned by any built-in yet.
-#[allow(dead_code)]
 pub enum Status {
     /// It completed with this exit status, the value of `$?`.
     Exited(i32),
+    /// `fg`: the job was killed by this signal. The status is `128 + n`, and
+    /// like a foreground job killed by SIGINT it stops the lists around it.
+    Signaled(nix::Signal),
+    /// `fg`: the job was stopped again by this signal (status `128 + n`); the
+    /// loops and lists around `fg` stop, like after a foreground job.
+    Stopped(nix::Signal),
     /// `exit`: leave the shell, or the subshell, with this status.
     Exit(i32),
     /// `return`: leave the function or the dot script with this status.
     Return(i32),
+    /// `.`: run this program, the contents of the file, in the current shell
+    /// environment as a dot script (`return` stops it), its status becomes the
+    /// status of the built-in.
+    Source(String),
     /// `break n`: leave the `n`th enclosing loop, `n >= 1`.
     Break(usize),
     /// `continue n`: go to the top of the `n`th enclosing loop, `n >= 1`.
@@ -103,78 +111,9 @@ impl Status {
     pub const FAILURE: Self = Self::Exited(1);
 }
 
-/// Why a built-in failed. It is reported by [`run`], the built-in only returns it.
-#[derive(Debug)]
-pub enum Error {
-    /// Invalid options or operands, found by clap: printed as clap formats it, with
-    /// status 2. `--help` is an error for clap too, it goes to stdout with status 0.
-    Usage(clap::Error),
-    /// Printed as `rush: <name>: <message>` on stderr.
-    Failure { status: i32, message: String },
-}
+pub use crate::error::{Context, Error};
 
-impl Error {
-    /// A failure with a status other than 1.
-    pub fn new(status: i32, message: impl Into<String>) -> Self {
-        Self::Failure {
-            status,
-            message: message.into(),
-        }
-    }
-}
-
-impl Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Usage(e) => write!(f, "{e}"),
-            Self::Failure { message, .. } => write!(f, "{message}"),
-        }
-    }
-}
-
-impl From<clap::Error> for Error {
-    fn from(e: clap::Error) -> Self {
-        Self::Usage(e)
-    }
-}
-
-/// A system call failed: the message is the one of C's `strerror`.
-impl From<io::Error> for Error {
-    fn from(e: io::Error) -> Self {
-        Self::new(1, nix::error_message(&e))
-    }
-}
-
-impl From<String> for Error {
-    fn from(message: String) -> Self {
-        Self::new(1, message)
-    }
-}
-
-impl From<&str> for Error {
-    fn from(message: &str) -> Self {
-        Self::new(1, message)
-    }
-}
-
-/// A change to a readonly variable: `X: readonly variable`.
-impl From<ReadonlyError> for Error {
-    fn from(e: ReadonlyError) -> Self {
-        Self::new(1, e.to_string())
-    }
-}
-
-/// Say what an io error was about: `cd: nope: No such file or directory`.
-pub trait Context<T> {
-    fn context(self, what: impl Display) -> Result<T, Error>;
-}
-
-impl<T> Context<T> for io::Result<T> {
-    fn context(self, what: impl Display) -> Result<T, Error> {
-        self.map_err(|e| Error::new(1, format!("{what}: {}", nix::error_message(&e))))
-    }
-}
-
+/// Why a built-in failed is an [`Error`](crate::error::Error): it is reported by [`run`], the built-in only returns it.
 pub type BuiltinResult = Result<Status, Error>;
 
 /// A built-in borrows its [`Builtin`]: [`run`] still needs the streams afterwards,
@@ -193,17 +132,20 @@ pub type FnBuiltin = fn(&mut Builtin) -> BuiltinResult;
 ///
 /// `--help` as the first argument prints the help of the built-in instead of
 /// running it, like bash: also for the built-ins that don't parse their
-/// arguments (`: --help`, `eval --help`).
-pub fn run(f: FnBuiltin, mut bi: Builtin) -> Result<Status, i32> {
+/// arguments (`: --help`, `eval --help`), but not for `exit` and `trap`,
+/// which have no options in dash (`help exit` still shows theirs).
+pub fn run(f: FnBuiltin, mut bi: Builtin) -> Result<Status, Error> {
     if bi.args.get(1) == Some(&"--help")
+        && !matches!(bi.args[0], "exit" | "trap")
         && let Some(mut cmd) = help_command(bi.args[0])
     {
         return match write!(bi.stdout, "{}", cmd.render_long_help()).and_then(|_| bi.stdout.flush())
         {
             Ok(()) => Ok(Status::SUCCESS),
             Err(e) => {
-                let _ = bi.report(nix::error_message(&e));
-                Err(1)
+                let error = Error::from(e).with_command(bi.args[0]);
+                let _ = error.report(bi.stderr);
+                Err(error)
             }
         };
     }
@@ -215,20 +157,20 @@ pub fn run(f: FnBuiltin, mut bi: Builtin) -> Result<Status, i32> {
 
     // When even the diagnostic cannot be written there is nothing left to do, the
     // status still tells that it failed.
-    match result {
-        Ok(status) => Ok(status),
-        Err(Error::Usage(e)) if e.use_stderr() => {
-            let _ = write!(bi.stderr, "{e}");
-            Err(2)
-        }
+    let error = match result {
+        Ok(status) => return Ok(status),
+        Err(error) => error.with_command(bi.args[0]),
+    };
+
+    match error.usage() {
         // `--help`: not an error.
-        Err(Error::Usage(e)) => {
+        Some(e) if !e.use_stderr() => {
             let _ = write!(bi.stdout, "{e}").and_then(|_| bi.stdout.flush());
             Ok(Status::SUCCESS)
         }
-        Err(Error::Failure { status, message }) => {
-            let _ = bi.report(message);
-            Err(status)
+        _ => {
+            let _ = error.report(bi.stderr);
+            Err(error)
         }
     }
 }
@@ -312,11 +254,66 @@ fn print_declarations(
     Ok(())
 }
 
-/// Body of the built-ins that are not implemented yet: report it and fail. Not an
-/// error, so that a missing special built-in doesn't exit a script.
-fn not_implemented(bi: &mut Builtin) -> BuiltinResult {
-    bi.report("not implemented yet")?;
-    Ok(Status::FAILURE)
+/// An option found by [`parse_options`]: its letter and, for an option that takes
+/// one, its argument.
+type Opt<'a> = (char, Option<&'a str>);
+
+/// POSIX option parsing (XBD §12.2, Utility Syntax Guidelines 3 to 10) for the
+/// built-ins that don't use clap: `args` are the arguments without the name,
+/// `spec` is the string of `getopts`, the letters of the options, each followed by
+/// `:` when it takes an argument (`"LP"`, `"f:"`). Options are only read before
+/// the first operand (`cd dir -P` has the operand `-P`), they can be grouped
+/// (`-LP`), their argument attached or separate (`-fx`, `-f x`), `--` ends them
+/// and a lone `-` is an operand. Gives the options in order and the operands.
+///
+/// An unknown option or a missing argument is a usage error, status 2 like dash
+/// (`rush: cd: -x: invalid option`) followed by the `usage` line.
+fn parse_options<'a>(
+    args: &[&'a str],
+    spec: &str,
+    usage: &str,
+) -> Result<(Vec<Opt<'a>>, Vec<&'a str>), Error> {
+    let usage_error = |message: String| Error::new(2, format!("{message}\nusage: {usage}"));
+    let mut options = Vec::new();
+    let mut i = 0;
+
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        if *arg == "--" {
+            break;
+        }
+        let Some(letters) = arg.strip_prefix('-').filter(|l| !l.is_empty()) else {
+            i -= 1;
+            break;
+        };
+
+        for (at, letter) in letters.char_indices() {
+            let takes_argument = match spec.find(letter) {
+                Some(pos) if letter != ':' => spec[pos + 1..].starts_with(':'),
+                _ => return Err(usage_error(format!("-{letter}: invalid option"))),
+            };
+            if !takes_argument {
+                options.push((letter, None));
+                continue;
+            }
+            // The rest of the word, or the next one.
+            let rest = &letters[at + letter.len_utf8()..];
+            let value = if !rest.is_empty() {
+                rest
+            } else if let Some(next) = args.get(i) {
+                i += 1;
+                next
+            } else {
+                return Err(usage_error(format!(
+                    "-{letter}: option requires an argument"
+                )));
+            };
+            options.push((letter, Some(value)));
+            break;
+        }
+    }
+
+    Ok((options, args[i..].to_vec()))
 }
 
 /// The two kinds of built-ins (POSIX §2.14, §1.6). They differ in two ways:
@@ -341,7 +338,8 @@ pub struct BuiltinDef {
 
 /// The built-in called `name`, if any. The command search (§2.9.1) finds a
 /// special built-in first, then a function, then a regular built-in, then a
-/// program in PATH. There are no functions yet, so one lookup covers both kinds.
+/// program in PATH: the executor (`Executor::expand_command`) puts the
+/// functions, which it owns, between the two kinds this finds.
 pub fn find(name: &str) -> Option<BuiltinDef> {
     BUILTINS.get(name).copied()
 }
@@ -437,6 +435,7 @@ static BUILTINS: LazyLock<HashMap<&str, BuiltinDef>> = LazyLock::new(|| {
         // Not POSIX: like bash's.
         ("help", self::help::help, self::help::Args::command),
         ("jobs", self::jobs::jobs, self::jobs::Args::command),
+        ("kill", self::kill::kill, self::kill::Args::command),
         ("pwd", self::pwd::pwd, self::pwd::Args::command),
         ("read", self::read::read, self::read::Args::command),
         ("true", self::r#true::r#true, self::r#true::Args::command),
@@ -537,7 +536,7 @@ mod tests {
         );
 
         Output {
-            status,
+            status: status.map_err(|e| e.status()),
             all_flushed: stdout.flushed == stdout.data.len(),
             stdout: String::from_utf8(stdout.data).unwrap(),
             stderr: String::from_utf8(stderr).unwrap(),
@@ -723,6 +722,38 @@ mod tests {
     }
 
     #[test]
+    fn options_stop_at_the_first_operand() {
+        let (options, operands) = parse_options(&["-LP", "dir", "-P"], "LP", "x").unwrap();
+        assert_eq!(options, [('L', None), ('P', None)]);
+        assert_eq!(operands, ["dir", "-P"]);
+    }
+
+    #[test]
+    fn double_dash_ends_options_and_dash_is_an_operand() {
+        assert_eq!(parse_options(&["--", "-P"], "P", "x").unwrap().1, ["-P"]);
+        assert_eq!(parse_options(&["-"], "P", "x").unwrap().1, ["-"]);
+    }
+
+    #[test]
+    fn option_arguments_are_attached_or_separate() {
+        let (options, operands) = parse_options(&["-fx", "-f", "y", "z"], "f:", "x").unwrap();
+        assert_eq!(options, [('f', Some("x")), ('f', Some("y"))]);
+        assert_eq!(operands, ["z"]);
+        assert!(parse_options(&["-f"], "f:", "x").is_err());
+    }
+
+    #[test]
+    fn unknown_options_are_usage_errors() {
+        match parse_options(&["-x"], "P", "u") {
+            Err(error) => {
+                assert_eq!(error.status(), 2);
+                assert_eq!(error.to_string(), "-x: invalid option\nusage: u")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn report_does_not_stop_the_builtin() {
         fn partial(bi: &mut Builtin) -> BuiltinResult {
             bi.report("a: bad")?;
@@ -735,14 +766,6 @@ mod tests {
         assert_eq!(output.status, Ok(Status::FAILURE));
         assert_eq!(output.stderr, "rush: name: a: bad\n");
         assert_eq!(output.stdout, "b\n");
-    }
-
-    #[test]
-    fn a_stub_fails_without_an_error() {
-        let output = run_builtin(not_implemented, &["set", "-e"]);
-
-        assert_eq!(output.status, Ok(Status::FAILURE));
-        assert_eq!(output.stderr, "rush: set: not implemented yet\n");
     }
 
     #[test]

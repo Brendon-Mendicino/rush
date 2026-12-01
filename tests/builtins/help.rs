@@ -57,9 +57,9 @@ fn an_unknown_name_fails_and_goes_on() {
 
 #[test]
 fn dash_dash_help_works_for_every_builtin() {
-    // `:` and `eval` don't parse their arguments, `set` is a stub, `exit`
-    // would leave the shell.
-    let output = run_shell(": --help\neval --help\nset --help\nexit --help\necho after\n");
+    // `:` and `eval` don't parse their arguments. `exit` and `trap` have no
+    // `--help`, like dash (`help exit` still shows theirs).
+    let output = run_shell(": --help\neval --help\nset --help\nhelp exit\necho after\n");
     let out = stdout(&output);
 
     assert!(output.status.success());

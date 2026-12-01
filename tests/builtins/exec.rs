@@ -144,7 +144,7 @@ fn a_failed_redirection_exits_a_non_interactive_shell() {
 
     assert!(stderr(&output).contains("missing"));
     assert_eq!(stdout(&output), "");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]

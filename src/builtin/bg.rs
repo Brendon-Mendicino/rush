@@ -36,7 +36,7 @@ pub(super) struct Args {
 pub fn bg(bi: &mut Builtin) -> BuiltinResult {
     let args: Args = bi.parse()?;
 
-    if !bi.shell.is_interactive {
+    if !bi.shell.job_control() {
         return Err("no job control".into());
     }
 

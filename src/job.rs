@@ -260,6 +260,32 @@ impl JobTable {
         }
     }
 
+    /// The job with a process `pid`: the process IDs "known" to the shell
+    /// (`wait`, POSIX §2.9.3.1) are the ones of the jobs in the table.
+    pub fn find_pid(&self, pid: Pid) -> Option<usize> {
+        self.jobs
+            .iter()
+            .find(|(_, entry)| entry.job.job_status.contains_key(&pid))
+            .map(|(&number, _)| number)
+    }
+
+    /// Keep at most `limit` completed jobs: the oldest ones (the lowest job
+    /// numbers) are forgotten. A non-interactive shell keeps the jobs that
+    /// completed until `jobs` reports them, and POSIX only requires
+    /// `{CHILD_MAX}` of them to be remembered (§2.9.3.1).
+    pub fn forget_completed(&mut self, limit: usize) {
+        let done: Vec<usize> = self
+            .jobs
+            .iter()
+            .filter(|(_, entry)| matches!(entry.job.state(), JobState::Done(_)))
+            .map(|(&number, _)| number)
+            .collect();
+
+        for number in &done[..done.len().saturating_sub(limit)] {
+            self.jobs.remove(number);
+        }
+    }
+
     /// Collect, without blocking, what happened to the jobs. A job whose state
     /// changed has something to report.
     pub fn update_status(&mut self) {
@@ -267,7 +293,7 @@ impl JobTable {
             let before = entry.job.state();
 
             if let Err(e) = Waiter::update_status(&mut entry.job) {
-                eprintln!("rush: wait: {e}");
+                crate::error::Error::system("wait", &e).eprint();
             }
 
             if entry.job.state() != before {
@@ -292,8 +318,16 @@ impl JobTable {
         let command = &entry.command;
 
         Some(if long {
-            let pgid = entry.job.leader().as_raw();
-            format!("[{number}] {marker} {pgid} {state} {command}")
+            let leader = entry.job.leader();
+            let mut line = format!("[{number}] {marker} {} {state} {command}", leader.as_raw());
+
+            // The other processes of the job, on lines of their own with only
+            // their process ID (the spec allows leaving out the other fields).
+            let indent = format!("[{number}] {marker} ").len();
+            for pid in entry.job.pids().filter(|&pid| pid != leader) {
+                line.push_str(&format!("\n{:indent$}{}", "", pid.as_raw()));
+            }
+            line
         } else {
             format!("[{number}] {marker} {state} {command}")
         })
@@ -534,6 +568,13 @@ impl Job {
         }
     }
 
+    /// The process IDs of the job, in increasing order.
+    pub fn pids(&self) -> impl Iterator<Item = Pid> {
+        let mut pids: Vec<Pid> = self.job_status.keys().copied().collect();
+        pids.sort();
+        pids.into_iter()
+    }
+
     pub fn pending(&self) -> Vec<Pid> {
         // Collected: `update_status` changes the job while going through them.
         self.pending_pids().collect()
@@ -698,6 +739,38 @@ mod tests {
         // The shell's group (no job control).
         let shared = JobBuilder::new().build(Pid::from_raw(1), Pid::from_raw(11));
         assert_eq!(shared.leader(), Pid::from_raw(11));
+    }
+
+    #[test]
+    fn find_pid_and_forget_completed() {
+        let mut table = JobTable::default();
+        table.insert(job(10, ProcStatus::Exited(0)), "a".into());
+        table.insert(running(11), "b".into());
+        table.insert(job(12, ProcStatus::Exited(0)), "c".into());
+        table.insert(job(13, ProcStatus::Exited(0)), "d".into());
+
+        assert_eq!(table.find_pid(Pid::from_raw(12)), Some(3));
+        assert_eq!(table.find_pid(Pid::from_raw(99)), None);
+
+        // The oldest completed ones go, the running job stays.
+        table.forget_completed(1);
+        assert_eq!(table.numbers(), [2, 4]);
+    }
+
+    #[test]
+    fn a_long_line_lists_every_process() {
+        let mut builder = JobBuilder::new();
+        builder.add_job(Pid::from_raw(10));
+        let mut table = JobTable::default();
+        table.insert(
+            builder.build(Pid::from_raw(10), Pid::from_raw(11)),
+            "a | b".into(),
+        );
+
+        assert_eq!(
+            table.format_line(1, true).unwrap(),
+            "[1] + 10 Running a | b\n      11"
+        );
     }
 
     #[test]

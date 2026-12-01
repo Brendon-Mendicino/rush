@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 
 use common::{
-    pty::{InteractiveShell, RED},
+    pty::{InteractiveShell, PROMPT, RED},
     run_shell, stdout,
 };
 
@@ -384,18 +384,20 @@ fn ctrl_c_in_the_condition_stops_until() {
 }
 
 #[test]
-fn ctrl_z_in_an_if_stops_only_the_command() {
+fn ctrl_z_in_an_if_stops_the_command_and_what_follows_it() {
     let mut sh = InteractiveShell::spawn();
 
-    // The if runs in the shell: its commands are jobs of their own.
+    // The if runs in the shell: its commands are jobs of their own, and the
+    // stopped one ends the `if` (like bash): `after` doesn't run.
     sh.send("if true; then sleep 30; echo after; fi\n");
     let pgid = sh.wait_foreground_job("sleep");
     sh.send("\x1a");
 
     sh.stderr.expect("[1] + Stopped (SIGTSTP) sleep 30\n");
-    sh.stdout.expect("after\r\n");
     sh.expect_prompt();
     assert_eq!(sh.foreground_pgid(), sh.pid());
+    sh.send("echo end\n");
+    assert_eq!(sh.stdout.expect("end\r\n"), "end\r\n");
 
     unsafe { libc::kill(-pgid, libc::SIGKILL) };
 }
@@ -406,4 +408,235 @@ fn hyphen_shows_interactive_and_job_control() {
 
     sh.send("echo \"[$-]\"\n");
     sh.stdout.expect("[im]\r\n");
+}
+
+#[test]
+fn an_incomplete_command_gets_the_continuation_prompt() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("if true\n");
+    sh.stdout.expect("> ");
+    sh.send("then echo yes\n");
+    sh.stdout.expect("> ");
+    sh.send("fi\n");
+    assert!(sh.expect_prompt().contains("yes"));
+
+    sh.send("echo \"a\n");
+    sh.stdout.expect("> ");
+    sh.send("b\"\n");
+    assert!(sh.expect_prompt().contains("a\r\nb"));
+}
+
+#[test]
+fn stdin_and_stderr_must_be_terminals_to_be_interactive() {
+    // Only stdin (and stdout) is a terminal here: no `-i`, no prompt, no job
+    // control.
+    let mut sh = InteractiveShell::start(&[]);
+
+    sh.send("echo \"[$-]\"\n");
+    let output = sh.stdout.expect("[]\r\n");
+    assert!(!output.contains(PROMPT), "{output:?}");
+}
+
+#[test]
+fn ignoreeof_keeps_an_interactive_shell_running() {
+    let mut sh = InteractiveShell::spawn_args(&["-o", "ignoreeof"]);
+
+    sh.send("\x04");
+    sh.stderr.expect("Use \"exit\" to leave the shell.\n");
+    sh.expect_prompt();
+
+    // Still reading commands, and `exit` leaves.
+    sh.send("echo alive\n");
+    sh.stdout.expect("alive\r\n");
+    sh.send("exit 3\n");
+    assert_eq!(sh.child.wait().unwrap().code(), Some(3));
+}
+
+#[test]
+fn eof_exits_an_interactive_shell_without_ignoreeof() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("\x04");
+    assert_eq!(sh.child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn notify_reports_a_finished_job_at_once() {
+    let mut sh = InteractiveShell::spawn_args(&["-b"]);
+
+    sh.send("sleep 0.3 &\n");
+    sh.stderr.expect("[1] ");
+    sh.expect_prompt();
+
+    // Nothing is typed: the report comes by itself, and the prompt after it.
+    sh.stderr.expect("[1] + Done sleep 0.3\n");
+    sh.expect_prompt();
+
+    // Only once.
+    sh.send("jobs\necho end\n");
+    let output = sh.stdout.expect("end\r\n");
+    assert!(!output.contains("[1]"), "{output:?}");
+}
+
+#[test]
+fn set_b_turns_notify_on() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("set -b\n");
+    sh.expect_prompt();
+    sh.send("sleep 0.3 &\n");
+    sh.stderr.expect("[1] ");
+    sh.expect_prompt();
+    // The shell is already waiting for the next line.
+    sh.stderr.expect("[1] + Done sleep 0.3\n");
+}
+
+#[test]
+fn monitor_can_be_turned_off_and_on_in_an_interactive_shell() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("set +m\n");
+    sh.expect_prompt();
+    sh.send("echo \"[$-]\"\n");
+    assert!(sh.expect_prompt().contains("[i]\r\n"));
+    sh.send("fg\n");
+    sh.stderr.expect("no job control");
+    sh.expect_prompt();
+
+    // Without job control a command stays in the shell's group, which keeps the
+    // terminal.
+    sh.send("cat /proc/self/stat\n");
+    let output = sh.expect_prompt();
+    let (_, pgrp, tpgid) = stat_ids(&output);
+    assert_eq!((pgrp, tpgid), (sh.pid(), sh.pid()));
+
+    sh.send("set -m\n");
+    sh.expect_prompt();
+    sh.send("echo \"[$-]\"\n");
+    assert!(sh.expect_prompt().contains("[im]\r\n"));
+    sh.send("cat /proc/self/stat\n");
+    let output = sh.expect_prompt();
+    let (pid, pgrp, tpgid) = stat_ids(&output);
+    assert_eq!((pgrp, tpgid), (pid, pid));
+}
+
+#[test]
+fn monitor_in_a_script_on_a_terminal_gives_job_control() {
+    // stdin is the terminal, the commands come from `-c`.
+    let mut sh = InteractiveShell::start(&["-m", "-c", "echo \"[$-]\"; cat /proc/self/stat"]);
+
+    let output = sh.stdout.expect("[m]\r\n");
+    assert!(!output.contains("not"), "{output:?}");
+    let output = sh.stdout.expect("\r\n");
+    let (pid, pgrp, tpgid) = stat_ids(&output);
+    assert_eq!((pgrp, tpgid), (pid, pid));
+}
+
+#[test]
+fn ctrl_z_in_a_loop_stops_the_loop() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("for i in 1 2; do sleep 30; echo it$i; done; echo after\n");
+    sh.wait_foreground_job("sleep");
+    sh.send("\x1a");
+    sh.stderr.expect("[1] + Stopped (SIGTSTP) sleep 30\n");
+    sh.expect_prompt();
+
+    // Neither the rest of the body, the next iteration nor what follows the
+    // loop run (like bash).
+    sh.send("echo end\n");
+    let output = sh.stdout.expect("end\r\n");
+    assert_eq!(output, "end\r\n");
+
+    // Killing the stopped job continues it so that it can die.
+    sh.send("kill %1; wait %1; echo st$?\n");
+    sh.stdout.expect("st143\r\n");
+}
+
+#[test]
+fn ctrl_z_stops_an_and_or_list_and_the_rest_of_the_line() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("sleep 30 || echo or; echo seq\n");
+    sh.wait_foreground_job("sleep");
+    sh.send("\x1a");
+    sh.stderr.expect("[1] + Stopped (SIGTSTP) sleep 30\n");
+    sh.expect_prompt();
+
+    sh.send("echo end\n");
+    assert_eq!(sh.stdout.expect("end\r\n"), "end\r\n");
+    sh.send("kill -9 %1\n");
+    sh.expect_prompt();
+}
+
+#[test]
+fn fg_killed_by_sigint_stops_the_lists_around_it() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("sleep 30 &\n");
+    sh.expect_prompt();
+
+    sh.send("fg || echo or; echo seq\n");
+    sh.stdout.expect("sleep 30\r\n");
+    sh.wait_foreground_process("sleep");
+    sh.send("\x03");
+    sh.expect_prompt();
+
+    sh.send("echo end\n");
+    assert_eq!(sh.stdout.expect("end\r\n"), "end\r\n");
+}
+
+#[test]
+fn fg_stopped_again_stops_the_lists_around_it() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("sleep 30\n");
+    sh.wait_foreground_job("sleep");
+    sh.send("\x1a");
+    sh.stderr.expect("[1] + Stopped (SIGTSTP) sleep 30\n");
+    sh.expect_prompt();
+
+    sh.send("fg; echo seq\n");
+    sh.stdout.expect("sleep 30\r\n");
+    sh.wait_foreground_job("sleep");
+    sh.send("\x1a");
+    sh.stderr.expect("[1] + Stopped (SIGTSTP) sleep 30\n");
+    sh.expect_prompt();
+
+    sh.send("echo end\n");
+    assert_eq!(sh.stdout.expect("end\r\n"), "end\r\n");
+    sh.send("kill -9 %1\n");
+    sh.expect_prompt();
+}
+
+#[test]
+fn bg_keeps_the_job_known_to_wait_and_kill() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("sleep 30\n");
+    sh.wait_foreground_job("sleep");
+    sh.send("\x1a");
+    sh.stderr.expect("[1] + Stopped (SIGTSTP) sleep 30\n");
+    sh.expect_prompt();
+
+    sh.send("bg\n");
+    sh.stdout.expect("[1] sleep 30\r\n");
+    sh.expect_prompt();
+    sh.send("kill -HUP %1; wait %1; echo st$?\n");
+    sh.stdout.expect("st129\r\n");
+}
+
+#[test]
+fn wait_for_a_background_job_with_job_control() {
+    let mut sh = InteractiveShell::spawn();
+
+    sh.send("(sleep 0.2; exit 5) &\n");
+    sh.expect_prompt();
+    sh.send("wait %1; echo st$?\n");
+    sh.stdout.expect("st5\r\n");
+
+    // It was forgotten by `wait`: nothing to report at the next prompt.
+    sh.send("jobs; echo end\n");
+    assert!(!sh.stdout.expect("end\r\n").contains("[1]"));
 }

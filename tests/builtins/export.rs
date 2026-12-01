@@ -127,3 +127,13 @@ fn p_can_be_read_back() {
     ));
     assert_eq!(stdout(&output), "a b'c\n\nset\n");
 }
+
+#[test]
+fn a_name_value_operand_is_not_field_split() {
+    let output = run_shell(
+        "y='1 2'; export A=$y B=\"x y\"$y C=*; printenv A B C\n\
+         z='E=a b'; export $z; printenv E\n",
+    );
+
+    assert_eq!(stdout(&output), "1 2\nx y1 2\n*\na\n");
+}

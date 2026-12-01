@@ -6,7 +6,7 @@ use std::{env, fs, io, os::unix::fs::MetadataExt, path::Path};
 use clap::Parser;
 
 use crate::{
-    builtin::{Builtin, BuiltinResult, Context, Error, Status},
+    builtin::{Builtin, BuiltinResult, Context, Error, Status, parse_options},
     nix,
     shell::ShellEnv,
 };
@@ -39,6 +39,7 @@ use crate::{
     verbatim_doc_comment,
     override_usage = "cd [-L|-P] [directory]\n       cd -"
 )]
+#[allow(dead_code)] // only the help text: the arguments are read by `parse_options`
 pub(super) struct Args {
     /// Handle `..` logically, before resolving symbolic links (default).
     #[arg(short = 'L', overrides_with = "physical")]
@@ -50,10 +51,22 @@ pub(super) struct Args {
     directory: Option<String>,
 }
 
-pub fn cd(bi: &mut Builtin) -> BuiltinResult {
-    let args: Args = bi.parse()?;
+const USAGE: &str = "cd [-L|-P] [directory]";
 
-    if let Some(new_dir) = change_dir(&args, &mut bi.shell.env)? {
+/// The arguments are read with [`parse_options`], not clap: options only come
+/// before the operand (`cd dir -P` has too many operands, where dash ignores the
+/// extra one and bash fails too), and the errors are the POSIX ones.
+pub fn cd(bi: &mut Builtin) -> BuiltinResult {
+    let (options, operands) = parse_options(&bi.args[1..], "LP", USAGE)?;
+    // The last one wins.
+    let physical = options.last().is_some_and(|(letter, _)| *letter == 'P');
+    let directory = match operands[..] {
+        [] => None,
+        [directory] => Some(directory),
+        _ => return Err(Error::new(2, format!("too many arguments\nusage: {USAGE}"))),
+    };
+
+    if let Some(new_dir) = change_dir(physical, directory, &mut bi.shell.env)? {
         writeln!(bi.stdout, "{new_dir}")?;
     }
 
@@ -63,9 +76,13 @@ pub fn cd(bi: &mut Builtin) -> BuiltinResult {
 /// Change directory and update `PWD` and `OLDPWD`. Returns the new directory when
 /// it must be printed (`cd -`, or a directory found through a non-empty `CDPATH`
 /// entry). On error the working directory is unchanged.
-fn change_dir(args: &Args, env: &mut ShellEnv) -> Result<Option<String>, Error> {
+fn change_dir(
+    physical: bool,
+    directory: Option<&str>,
+    env: &mut ShellEnv,
+) -> Result<Option<String>, Error> {
     // Steps 1-2.
-    let (directory, mut print) = operand(args, env)?;
+    let (directory, mut print) = operand(directory, env)?;
 
     // Where `cd` starts from. When it cannot be determined, `..` can only be
     // handled physically.
@@ -77,7 +94,7 @@ fn change_dir(args: &Args, env: &mut ShellEnv) -> Result<Option<String>, Error> 
     // Steps 7-8: logically, the path is resolved against `PWD` and `..` removes the
     // previous component, instead of going to the parent of where a symbolic link
     // points to.
-    let logical = match (&old_pwd, args.physical) {
+    let logical = match (&old_pwd, physical) {
         (Some(pwd), false) => {
             let path = canonicalize(&join(pwd, &curpath))
                 .map_err(|message| Error::from(format!("{directory}: {message}")))?;
@@ -111,8 +128,8 @@ fn change_dir(args: &Args, env: &mut ShellEnv) -> Result<Option<String>, Error> 
 
 /// The directory operand, `$HOME` without one and `$OLDPWD` for `-`, and whether
 /// the new directory must be printed.
-fn operand(args: &Args, env: &ShellEnv) -> Result<(String, bool), Error> {
-    match args.directory.as_deref() {
+fn operand(directory: Option<&str>, env: &ShellEnv) -> Result<(String, bool), Error> {
+    match directory {
         // Implementation-defined without `HOME`: an error, like other shells.
         None => match env.get("HOME") {
             Some(home) if !home.is_empty() => Ok((home.to_owned(), false)),

@@ -1,8 +1,9 @@
 //! A word after the first step of the expansions (§2.6), and the steps that
-//! follow it: field splitting (§2.6.5), then quote removal (§2.6.7).
-//!
-//! TODO: pathname expansion (§2.6.6) goes between the two; it needs to know
-//! which characters were quoted.
+//! follow it: field splitting (§2.6.5), then pathname expansion (§2.6.6, done
+//! by `glob.rs` on the [`Field`]s), then quote removal (§2.6.7). Each field
+//! keeps, besides its text, the pattern it makes when it has an unquoted
+//! `*`, `?` or `[`: the quoted characters escaped with a `\`, so that they
+//! match themselves.
 
 use super::ifs::{Delimiter, Ifs};
 
@@ -28,11 +29,25 @@ pub struct ExpandedWord {
     pieces: Vec<Piece>,
 }
 
+/// A field after field splitting: its text (quotes removed), and the pattern
+/// it stands for when it has an unquoted pattern character (`*`, `?`, `[`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub text: String,
+    /// The text with `\` before each quoted character (what a quote or an
+    /// escape protected); `None` when nothing in the field is special.
+    pub pattern: Option<String>,
+}
+
 /// Field splitting at work: the fields done, and the one being built.
 #[derive(Debug, Default)]
 struct FieldBuilder {
-    done: Vec<String>,
+    done: Vec<Field>,
     current: String,
+    /// The current field as a pattern, with the quoted characters escaped.
+    pattern: String,
+    /// The current field has an unquoted pattern character.
+    glob: bool,
     /// The current field holds quoted text: it stays even when it is empty
     /// (`""`), where an unquoted expansion that gives nothing is removed.
     keep: bool,
@@ -68,6 +83,34 @@ impl ExpandedWord {
         self.pieces.append(&mut other.pieces);
     }
 
+    /// Unquoted text of the word as written (`raw` still has its escapes):
+    /// each character a `\` escapes counts as quoted, so `\*` is not a
+    /// pattern. Like `Token::text` for a `Literal` (a `\` before a newline
+    /// goes away with it, a last `\` stays).
+    pub fn push_literal(&mut self, raw: &str) {
+        let mut plain = String::new();
+        let mut chars = raw.chars().peekable();
+
+        while let Some(c) = chars.next() {
+            let Some(&next) = chars.peek().filter(|_| c == '\\') else {
+                plain.push(c);
+                continue;
+            };
+
+            chars.next();
+            if !plain.is_empty() {
+                self.push_text(std::mem::take(&mut plain), false);
+            }
+            if next != '\n' {
+                self.push_text(next, true);
+            }
+        }
+
+        if !plain.is_empty() {
+            self.push_text(plain, false);
+        }
+    }
+
     /// The word of `${x:-word}`/`${x:+word}` is what the expansion gives: its
     /// unquoted text is split like any expansion (`${u:-a b}` gives two
     /// fields), what is quoted in it is not (`${u:-"a b"}`).
@@ -87,6 +130,15 @@ impl ExpandedWord {
     /// The fields of the word: field splitting by `ifs` (§2.6.5), then quote
     /// removal. A field that is empty and has no quoted text is removed.
     pub fn into_fields(self, ifs: &Ifs) -> Vec<String> {
+        self.into_patterns(ifs)
+            .into_iter()
+            .map(|field| field.text)
+            .collect()
+    }
+
+    /// The fields of the word as [`into_fields`](Self::into_fields), each
+    /// with the pattern it makes for pathname expansion.
+    pub fn into_patterns(self, ifs: &Ifs) -> Vec<Field> {
         let mut fields = FieldBuilder::default();
 
         for piece in self.pieces {
@@ -136,16 +188,32 @@ impl FieldBuilder {
     /// it is empty.
     fn push(&mut self, text: &str, quoted: bool) {
         self.current.push_str(text);
+        for c in text.chars() {
+            self.push_pattern(c, quoted);
+        }
         self.keep |= quoted;
+    }
+
+    /// A character of the current field, as part of its pattern.
+    fn push_pattern(&mut self, c: char, quoted: bool) {
+        if quoted {
+            self.pattern.push('\\');
+        } else {
+            self.glob |= matches!(c, '*' | '?' | '[');
+        }
+        self.pattern.push(c);
     }
 
     /// End the current field, kept only when it started.
     fn end_field(&mut self) {
-        let field = std::mem::take(&mut self.current);
-        if !field.is_empty() || self.keep {
-            self.done.push(field);
+        let text = std::mem::take(&mut self.current);
+        let pattern = std::mem::take(&mut self.pattern);
+        if !text.is_empty() || self.keep {
+            let pattern = self.glob.then_some(pattern);
+            self.done.push(Field { text, pattern });
         }
         self.keep = false;
+        self.glob = false;
     }
 
     /// Split what an unquoted expansion gave (§2.6.5), the first and the last
@@ -156,6 +224,7 @@ impl FieldBuilder {
         while let Some(c) = chars.next() {
             let Some(delimiter) = ifs.delimiter(c) else {
                 self.current.push(c);
+                self.push_pattern(c, false);
                 continue;
             };
 
@@ -191,7 +260,7 @@ impl FieldBuilder {
         }
     }
 
-    fn finish(mut self) -> Vec<String> {
+    fn finish(mut self) -> Vec<Field> {
         self.end_field();
         self.done
     }
@@ -232,6 +301,32 @@ mod tests {
     /// The fields of a lone unquoted expansion.
     fn split(ifs: Option<&str>, value: &str) -> Vec<String> {
         fields(ifs, vec![expansion(value)])
+    }
+
+    #[test]
+    fn fields_keep_their_pattern_with_the_quoted_characters_escaped() {
+        let patterns = |pieces| -> Vec<Option<String>> {
+            ExpandedWord { pieces }
+                .into_patterns(&Ifs::new(None))
+                .into_iter()
+                .map(|field| field.pattern)
+                .collect()
+        };
+        assert_eq!(patterns(vec![text("a*")]), [Some("a*".to_string())]);
+        assert_eq!(patterns(vec![quoted("a*")]), [None]);
+        assert_eq!(
+            patterns(vec![quoted("a*"), expansion("?b c")]),
+            [Some("\\a\\*?b".to_string()), None]
+        );
+    }
+
+    #[test]
+    fn escaped_characters_of_a_literal_count_as_quoted() {
+        let mut word = ExpandedWord::default();
+        word.push_literal("a\\*b*");
+        let fields = word.into_patterns(&Ifs::new(None));
+        assert_eq!(fields[0].text, "a*b*");
+        assert_eq!(fields[0].pattern.as_deref(), Some("a\\*b*"));
     }
 
     #[test]

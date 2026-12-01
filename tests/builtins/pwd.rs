@@ -90,7 +90,7 @@ fn dash_h_is_an_invalid_option() {
     let output = run_shell_in("pwd -h || echo failed\n", &dir);
 
     assert_eq!(stdout(&output), "failed\n");
-    assert!(stderr(&output).contains("unexpected argument '-h'"));
+    assert!(stderr(&output).contains("rush: pwd: -h: invalid option"));
 }
 
 #[test]
@@ -162,4 +162,34 @@ fn an_invalid_option_fails() {
     let output = run_shell_in("pwd -x || echo failed\n", &dir);
 
     assert_eq!(stdout(&output), "failed\n");
+}
+
+#[test]
+fn an_invalid_option_is_a_usage_error() {
+    let dir = test_dir("pwd_usage_error");
+
+    let output = run_shell_in("pwd -x\necho $?\n", &dir);
+
+    assert_eq!(stdout(&output), "2\n");
+    assert!(stderr(&output).contains("rush: pwd: -x: invalid option"));
+    assert!(stderr(&output).contains("usage: pwd [-L|-P]"));
+}
+
+#[test]
+fn double_dash_ends_the_options() {
+    let dir = test_dir("pwd_double_dash");
+
+    let output = run_shell_in("pwd -- && pwd -P -- \n", &dir);
+
+    assert_eq!(stdout(&output), format!("{}\n{}\n", real(&dir), real(&dir)));
+}
+
+#[test]
+fn an_operand_is_an_error() {
+    let dir = test_dir("pwd_operand");
+
+    let output = run_shell_in("pwd x || echo failed\n", &dir);
+
+    assert_eq!(stdout(&output), "failed\n");
+    assert!(stderr(&output).contains("rush: pwd: too many arguments"));
 }

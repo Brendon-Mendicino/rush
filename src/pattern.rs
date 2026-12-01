@@ -6,8 +6,13 @@
 //! before it: the expansion escapes what was quoted in the shell word
 //! (`${x#"*"}` is the pattern `\*`).
 //!
-//! TODO: collating symbols (`[.x.]`), equivalence classes (`[=x=]`), and the
-//! rules of pathname expansion (a leading `.`, `/` matched only literally).
+//! In the C and UTF-8 locales a collating symbol (`[.x.]`) is one character
+//! (a multi-character one, `[.hyphen.]`, is not supported: its `[` is an
+//! ordinary character of the bracket, as in dash and bash) and an equivalence
+//! class (`[=x=]`) is the character alone. dash knows neither (it matches
+//! them as plain characters); bash does. The rules of pathname expansion (a
+//! leading `.`, `/` matched only literally) are applied by the caller,
+//! component by component (`expansion/glob.rs`).
 
 /// A parsed pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,12 +221,19 @@ impl Bracket {
                 continue;
             }
 
-            let (first, len) = escaped(&chars[i..])?;
+            let (first, len) = element(&chars[i..])?;
+            if chars[i..].starts_with(&['[', '=']) && len == 5 {
+                // An equivalence class is a character of its own, never the
+                // end of a range.
+                items.push(BracketItem::Char(first));
+                i += len;
+                continue;
+            }
             i += len;
 
             // A range, unless the `-` is last (`[a-]`).
             if chars.get(i) == Some(&'-') && chars.get(i + 1).is_some_and(|&c| c != ']') {
-                let (last, len) = escaped(&chars[i + 1..])?;
+                let (last, len) = element(&chars[i + 1..])?;
                 i += 1 + len;
                 items.push(BracketItem::Range(first, last));
             } else {
@@ -238,6 +250,21 @@ impl Bracket {
         });
         found != self.negated
     }
+}
+
+/// The character of the collating symbol `[.x.]` or the equivalence class
+/// `[=x=]` at the start of `chars` (5 characters), `None` when it is not one.
+fn bracket_symbol(chars: &[char]) -> Option<(char, usize)> {
+    match chars {
+        ['[', delim @ ('.' | '='), c, end, ']', ..] if end == delim => Some((*c, 5)),
+        _ => None,
+    }
+}
+
+/// One element of a bracket expression: a collating symbol, an equivalence
+/// class, or [`escaped`].
+fn element(chars: &[char]) -> Option<(char, usize)> {
+    bracket_symbol(chars).or_else(|| escaped(chars))
 }
 
 /// The character at the start of `chars`, `\` quoting the next one, and how
@@ -344,6 +371,21 @@ mod tests {
         assert!(matches("a\\?", "a?"));
         assert!(matches("\\[a]", "[a]"));
         assert!(matches("a\\", "a\\"));
+    }
+
+    #[test]
+    fn collating_symbols_and_equivalence_classes() {
+        assert!(matches("[[.a.]]", "a"));
+        assert!(!matches("[[.a.]]", "b"));
+        assert!(matches("[[.-.]]", "-"));
+        assert!(matches("[[.a.]-[.c.]]", "b"));
+        assert!(!matches("[[.a.]-[.c.]]", "d"));
+        assert!(matches("[[=a=]b]", "a"));
+        assert!(matches("[[=a=]b]", "b"));
+        assert!(!matches("[![=a=]]", "a"));
+        assert!(matches("[![=a=]]", "z"));
+        // More than a character: not supported, an ordinary bracket.
+        assert!(!matches("[[.ab.]]", "a"));
     }
 
     #[test]

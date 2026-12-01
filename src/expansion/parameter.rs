@@ -4,9 +4,13 @@
 
 use super::{ExpandedWord, ExpansionError, Host, text, word};
 use crate::{
-    shell::Shell,
+    shell::{Shell, ShellOption},
     syntax::{ParamExpansion, ParamOp, Parameter, Special, Word},
 };
+
+fn identity(value: &str) -> String {
+    value.to_string()
+}
 
 /// A parameter expansion; `quoted` inside double quotes.
 pub(super) fn expand(
@@ -18,6 +22,29 @@ pub(super) fn expand(
     let value = host.shell().parameter(&param);
     let mut expanded = ExpandedWord::default();
 
+    // `set -u`: an unset parameter is an error, unless an operator gives it a
+    // value or tests it. `$@` and `$*` are never one (unset without
+    // positional parameters is not an error), and like dash an unset variable
+    // in an arithmetic expansion is 0.
+    let tested = matches!(
+        expansion.op,
+        Some(
+            ParamOp::Default { .. }
+                | ParamOp::Assign { .. }
+                | ParamOp::Error { .. }
+                | ParamOp::Alternative { .. }
+        )
+    );
+    if value.is_none()
+        && !tested
+        && !matches!(param, Parameter::Special(Special::At | Special::Star))
+        && host.shell().options.contains(&ShellOption::Nounset)
+    {
+        return Err(ExpansionError::expansion(format!(
+            "{param}: parameter not set"
+        )));
+    }
+
     // Between double quotes the expansion is a field even when it gives
     // nothing (`"${x:-}"`), but for `"$@"` without parameters.
     if quoted && param != Parameter::Special(Special::At) {
@@ -28,7 +55,13 @@ pub(super) fn expand(
     let missing = |colon: bool| value.as_deref().is_none_or(|v| colon && v.is_empty());
 
     match &expansion.op {
-        None => expanded.append(parameter_value(host.shell(), param, value, quoted)),
+        None => expanded.append(parameter_value(
+            host.shell(),
+            param,
+            value,
+            quoted,
+            &identity,
+        )),
         Some(ParamOp::Length) => {
             let length = match param {
                 Parameter::Special(Special::At | Special::Star) => host.shell().positional.len(),
@@ -40,13 +73,19 @@ pub(super) fn expand(
             if missing(*colon) {
                 expanded.append(operator_word(word, quoted, host)?);
             } else {
-                expanded.append(parameter_value(host.shell(), param, value, quoted));
+                expanded.append(parameter_value(
+                    host.shell(),
+                    param,
+                    value,
+                    quoted,
+                    &identity,
+                ));
             }
         }
         Some(ParamOp::Assign { colon, word }) => {
             if missing(*colon) {
                 let Parameter::Name(name) = param else {
-                    return Err(ExpansionError(format!(
+                    return Err(ExpansionError::expansion(format!(
                         "${param}: cannot assign in this way"
                     )));
                 };
@@ -54,7 +93,13 @@ pub(super) fn expand(
                 host.assign(name, text.clone())?;
                 expanded.push_result(text, quoted);
             } else {
-                expanded.append(parameter_value(host.shell(), param, value, quoted));
+                expanded.append(parameter_value(
+                    host.shell(),
+                    param,
+                    value,
+                    quoted,
+                    &identity,
+                ));
             }
         }
         Some(ParamOp::Error { colon, word }) => {
@@ -65,25 +110,32 @@ pub(super) fn expand(
                     "" => "parameter not set",
                     message => message,
                 };
-                return Err(ExpansionError(format!("{param}: {message}")));
+                return Err(ExpansionError::expansion(format!("{param}: {message}")));
             }
-            expanded.append(parameter_value(host.shell(), param, value, quoted));
+            expanded.append(parameter_value(
+                host.shell(),
+                param,
+                value,
+                quoted,
+                &identity,
+            ));
         }
         Some(ParamOp::Alternative { colon, word }) => {
             if !missing(*colon) {
                 expanded.append(operator_word(word, quoted, host)?);
             }
         }
-        // TODO: for `$@` and `$*` the pattern applies to each parameter.
+        // For `$@` and `$*` the pattern applies to each positional parameter
+        // (dash and bash), which keep their fields.
         Some(ParamOp::RemoveSuffix { largest, pattern }) => {
             let pattern = super::pattern(pattern, host)?;
-            let value = value.unwrap_or_default();
-            expanded.push_result(pattern.strip_suffix(&value, *largest), quoted);
+            let strip = |v: &str| pattern.strip_suffix(v, *largest).to_string();
+            expanded.append(parameter_value(host.shell(), param, value, quoted, &strip));
         }
         Some(ParamOp::RemovePrefix { largest, pattern }) => {
             let pattern = super::pattern(pattern, host)?;
-            let value = value.unwrap_or_default();
-            expanded.push_result(pattern.strip_prefix(&value, *largest), quoted);
+            let strip = |v: &str| pattern.strip_prefix(v, *largest).to_string();
+            expanded.append(parameter_value(host.shell(), param, value, quoted, &strip));
         }
     }
 
@@ -105,12 +157,14 @@ fn operator_word(
 /// `$*` unquoted, give each positional parameter with a boundary between
 /// them, the first and the last glued to the text around them (`"a$@b"`).
 /// `"$*"` is one field, joined by the `IFS` separator.
-// TODO: `set -u` makes an unset parameter an error.
+/// `map` is applied to the value, or to each positional parameter (the
+/// pattern operators).
 fn parameter_value(
     shell: &Shell,
     param: Parameter,
     value: Option<String>,
     quoted: bool,
+    map: &dyn Fn(&str) -> String,
 ) -> ExpandedWord {
     let mut expanded = ExpandedWord::default();
 
@@ -118,8 +172,14 @@ fn parameter_value(
     let joined = match param {
         Parameter::Special(Special::At) => " ".to_string(),
         Parameter::Special(Special::Star) if !quoted => shell.env.ifs().separator(),
+        // `"$*"`: one field, the parameters mapped one by one.
+        Parameter::Special(Special::Star) => {
+            let values: Vec<_> = shell.positional.iter().map(|v| map(v)).collect();
+            expanded.push_result(values.join(&shell.env.ifs().separator()), quoted);
+            return expanded;
+        }
         _ => {
-            expanded.push_result(value.unwrap_or_default(), quoted);
+            expanded.push_result(map(&value.unwrap_or_default()), quoted);
             return expanded;
         }
     };
@@ -128,7 +188,7 @@ fn parameter_value(
         if i > 0 {
             expanded.push_boundary(joined.clone());
         }
-        expanded.push_result(value.clone(), quoted);
+        expanded.push_result(map(value), quoted);
     }
 
     expanded

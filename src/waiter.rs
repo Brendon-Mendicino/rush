@@ -119,7 +119,7 @@ impl<'s> Waiter<'s> {
     /// Wait for a foreground job until it either completes or, with job control,
     /// gets stopped.
     pub fn wait(&self, job: Job) -> io::Result<WaitResult> {
-        if !self.shell.is_interactive {
+        if !self.shell.job_control() {
             return Self::wait_completed(job).map(WaitResult::Completed);
         }
 
@@ -141,7 +141,7 @@ impl<'s> Waiter<'s> {
     /// with job control, give the terminal back to the shell, as [`Waiter::wait`]
     /// does after a job.
     pub fn reclaim(&self) {
-        if self.shell.is_interactive {
+        if self.shell.job_control() {
             self.reclaim_terminal(None);
         }
     }

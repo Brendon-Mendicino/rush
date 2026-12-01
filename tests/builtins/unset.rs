@@ -1,5 +1,4 @@
-//! The `unset` built-in. `$X` can't be expanded yet: the variables are checked
-//! with `printenv` and with the listings of `export -p` and `readonly -p`.
+//! The `unset` built-in.
 
 use crate::common::{run_shell, stderr, stdout};
 
@@ -57,4 +56,43 @@ fn a_readonly_variable_exits_the_shell() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("rush: unset: R: readonly variable"));
     assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn f_removes_a_function() {
+    let output = run_shell("f() { echo f; }\nf\nunset -f f\nf\necho \"st=$?\"\n");
+
+    assert_eq!(stdout(&output), "f\nst=127\n");
+    assert!(stderr(&output).contains("f: command not found"));
+}
+
+#[test]
+fn f_leaves_the_variable_alone() {
+    let output = run_shell("f=1\nf() { echo f; }\nunset -f f\necho $f\n");
+
+    assert_eq!(stdout(&output), "1\n");
+}
+
+#[test]
+fn without_f_a_function_stays() {
+    // POSIX leaves it open when there is no such variable; dash keeps it.
+    let output = run_shell("f() { echo f; }\nunset f\nunset -v f\nf\n");
+
+    assert_eq!(stdout(&output), "f\n");
+}
+
+#[test]
+fn f_can_unset_several_and_a_missing_one_is_fine() {
+    let output = run_shell(
+        "a() { :; }\nb() { :; }\nunset -f a nope b && echo ok\na || echo gone\nb || echo gone\n",
+    );
+
+    assert_eq!(stdout(&output), "ok\ngone\ngone\n");
+}
+
+#[test]
+fn a_running_function_can_unset_itself() {
+    let output = run_shell("f() { unset -f f; echo still-runs; }\nf\nf\n");
+
+    assert_eq!(stdout(&output), "still-runs\n");
 }

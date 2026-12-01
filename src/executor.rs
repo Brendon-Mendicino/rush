@@ -1,28 +1,31 @@
 use crate::{
-    builtin::{self, Builtin, BuiltinDef, Kind, Status},
-    expansion::{self, ExpansionError, Host, Substitution},
+    alias,
+    builtin::{self, Builtin, BuiltinDef, Kind, Status, lookup},
+    error::{Error, RedirectContext, RedirectError, Scope},
+    expansion::{self, Host, Substitution},
     invocation::{Invocation, Source},
     job::{Job, JobBuilder, JobExit, JobTable},
     nix::{self, ForkResult, Pid, SigHandler, Signal, close, dup2_raw},
-    shell::{JOB_CONTROL_SIGNALS, ReadonlyError, Shell},
+    shell::{JOB_CONTROL_SIGNALS, ReadonlyError, Shell, ShellOption, TrapAction, TrapCondition},
     syntax::*,
-    tokenizer::{BufTokenizer, TokenType, Tokenizer, UnbufferedTokenizer},
+    tokenizer::{BufTokenizer, Tokenizer},
     waiter::{WaitResult, Waiter},
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
-    fmt,
     fs::{self, File},
-    io::{self, Read, Write},
-    iter,
+    io::{self, Read, Seek, Write},
+    iter, mem,
     ops::{Deref, DerefMut},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{fs::OpenOptionsExt, process::CommandExt},
     },
     panic::{self, AssertUnwindSafe},
-    path::Path,
+    path::{Path, PathBuf},
     process::{self, Stdio},
+    rc::Rc,
 };
 
 const RED: &str = "\x1b[31m";
@@ -46,6 +49,16 @@ pub enum ExecStatus {
     /// don't run until the loop takes it. `$?` is 0, the status of the
     /// built-in.
     Jump(LoopControl),
+    /// A `return` on its way to its function or dot script, with the status
+    /// of the function: like a jump, the commands around it don't run, and
+    /// every loop in between ends.
+    Return(i32),
+    /// An `exit` (or what exits the shell: a `set -e` failure, a fatal error,
+    /// §2.8.1) on its way to the top of the process, with its status: like a
+    /// jump, the commands around it don't run and every loop and function
+    /// in between ends. The top (the shell, or the forked child) runs the
+    /// EXIT trap and leaves ([`Executor::finish`]).
+    Exit(i32),
 }
 
 /// `break n` / `continue n` (§2.14): `n >= 1` levels of enclosing loops.
@@ -72,8 +85,6 @@ enum LoopStep {
 impl ExecStatus {
     pub const SUCCESS: Self = Self::Exited(0);
     pub const FAILURE: Self = Self::Exited(1);
-    /// Status of input that could not be parsed, same as other shells.
-    pub const SYNTAX_ERROR: Self = Self::Exited(2);
 
     /// Value for `$?`, following the shell convention of `128 + signum` for signals.
     pub fn code(self) -> i32 {
@@ -81,6 +92,7 @@ impl ExecStatus {
             Self::Exited(code) => code,
             Self::Signaled(sig) | Self::Stopped(sig) => 128 + sig as i32,
             Self::Jump(_) => 0,
+            Self::Return(code) | Self::Exit(code) => code,
         }
     }
 
@@ -95,23 +107,25 @@ impl ExecStatus {
         }
     }
 
-    /// The command was interrupted (Ctrl-C): the rest of the and-or list must
-    /// not run.
+    /// The command was interrupted (Ctrl-C) or stopped (Ctrl-Z): the rest of
+    /// the and-or list, the sequential list and the loop around it must not
+    /// run. A stopped job goes on in the background jobs, but the commands
+    /// after it don't start, like in bash (dash goes on with them).
     pub fn interrupted(self) -> bool {
-        matches!(self, Self::Signaled(Signal::SIGINT))
+        matches!(self, Self::Signaled(Signal::SIGINT) | Self::Stopped(_))
     }
 
-    /// A `break`/`continue` is on its way to its loop: the rest of the list
-    /// must not run.
+    /// A `break`/`continue` is on its way to its loop, a `return` to its
+    /// function or an `exit` to the top: the rest of the list must not run.
     pub fn jump(self) -> bool {
-        matches!(self, Self::Jump(_))
+        matches!(self, Self::Jump(_) | Self::Return(_) | Self::Exit(_))
     }
 
     /// Indicates whether the command exit is considered a failure
     pub fn failure(&self) -> bool {
         match self {
             Self::Stopped(_) | Self::Signaled(_) => true,
-            Self::Exited(0) | Self::Jump(_) => false,
+            Self::Exited(0) | Self::Jump(_) | Self::Return(_) | Self::Exit(_) => false,
             Self::Exited(_) => true,
         }
     }
@@ -145,9 +159,12 @@ fn job_exit(status: ExecStatus) -> JobExit {
         ExecStatus::Exited(code) => JobExit::Exited(code),
         // Keeps an interruption visible to the and-or list around it.
         ExecStatus::Signaled(sig) => JobExit::Signaled(sig),
-        // The job that stopped is already in the background jobs. A jump never
-        // gets here: every command of such a pipeline is forked.
-        status @ (ExecStatus::Stopped(_) | ExecStatus::Jump(_)) => JobExit::Exited(status.code()),
+        // The job that stopped is already in the background jobs. A jump or a
+        // return never gets here: every command of such a pipeline is forked.
+        status @ (ExecStatus::Stopped(_)
+        | ExecStatus::Jump(_)
+        | ExecStatus::Return(_)
+        | ExecStatus::Exit(_)) => JobExit::Exited(status.code()),
     }
 }
 
@@ -163,44 +180,161 @@ fn loop_step(status: ExecStatus) -> LoopStep {
         ExecStatus::Jump(LoopControl::Continue(n)) => {
             LoopStep::Stop(ExecStatus::Jump(LoopControl::Continue(n - 1)))
         }
-        // Interrupted (Ctrl-C): the whole loop stops.
-        status if status.interrupted() => LoopStep::Stop(status),
+        // Interrupted (Ctrl-C), or a `return`: the whole loop stops.
+        status if status.interrupted() || status.jump() => LoopStep::Stop(status),
         status => LoopStep::Ran(status),
     }
 }
 
-/// Report a command that could not be spawned. The status follows other shells:
-/// 127 when the program does not exist, 126 when it cannot be executed.
-fn spawn_failure(program: &str, err: &io::Error) -> ExecStatus {
-    let message = nix::error_message(err);
+/// `command [-p] name ...` as `command` runs a command: how many fields to skip
+/// to get to `name`, and whether `-p` was given. `None` when there is no name or
+/// an option that is not `-p` (`-v`, `-V`, an invalid one): then `command` is
+/// the built-in, which describes the name or reports the option.
+fn command_operand(fields: &[String]) -> Option<(usize, bool)> {
+    let mut default_path = false;
+    let mut at = 1;
+    while let Some(arg) = fields.get(at) {
+        match arg.as_str() {
+            "--" => {
+                at += 1;
+                break;
+            }
+            options if options.len() > 1 && options[1..].bytes().all(|b| b == b'p') => {
+                default_path = true;
+                at += 1;
+            }
+            options if options.starts_with('-') && options.len() > 1 => return None,
+            _ => break,
+        }
+    }
 
-    match err.kind() {
-        io::ErrorKind::NotFound if !program.contains('/') => {
-            eprintln!("rush: {program}: command not found");
-            ExecStatus::Exited(127)
-        }
-        io::ErrorKind::NotFound => {
-            eprintln!("rush: {program}: {message}");
-            ExecStatus::Exited(127)
-        }
-        io::ErrorKind::PermissionDenied => {
-            eprintln!("rush: {program}: {message}");
-            ExecStatus::Exited(126)
-        }
-        _ => {
-            eprintln!("rush: {program}: {message}");
-            ExecStatus::Exited(1)
-        }
+    (at < fields.len()).then_some((at, default_path))
+}
+
+/// What a redirection of a simple command is for: a special built-in (which
+/// exits on a redirection error) or any other utility.
+fn special_context(special: bool) -> RedirectContext {
+    if special {
+        RedirectContext::SpecialBuiltin
+    } else {
+        RedirectContext::Other
     }
 }
 
+/// Where the line ends with a line continuation (an odd number of backslashes
+/// before the newline), the offset of its backslash.
+fn continuation_start(line: &str) -> Option<usize> {
+    let body = line.strip_suffix('\n')?;
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    let backslashes = body.len() - body.trim_end_matches('\\').len();
+
+    (backslashes % 2 == 1).then(|| body.len() - 1)
+}
+
+/// The here-documents a line asks for, as `(delimiter, strip_tabs)`: the words
+/// after a `<<` or `<<-` outside quotes and comments, with their quotes removed.
+/// A scan of the text, only to know which lines are bodies before the parser
+/// runs (see `join_continuations`); the parser is what decides.
+fn here_documents(line: &str) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    let mut chars = line.chars().peekable();
+    let mut word_start = true;
+
+    while let Some(c) = chars.next() {
+        let at_word_start = mem::replace(&mut word_start, false);
+
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\'' => {
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                }
+            }
+            '"' | '`' => {
+                while let Some(q) = chars.next() {
+                    match q {
+                        '\\' => {
+                            chars.next();
+                        }
+                        q if q == c => break,
+                        _ => {}
+                    }
+                }
+            }
+            '#' if at_word_start => break,
+            ' ' | '\t' | ';' | '&' | '|' | '(' | ')' => word_start = true,
+            '<' if chars.peek() == Some(&'<') => {
+                chars.next();
+                if chars.peek() == Some(&'<') {
+                    // `<<<` is not a here-document.
+                    chars.next();
+                    continue;
+                }
+                let strip = chars.next_if_eq(&'-').is_some();
+                while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+
+                let mut delimiter = String::new();
+                while let Some(c) = chars.next_if(|c| {
+                    !matches!(
+                        c,
+                        ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+                    )
+                }) {
+                    match c {
+                        '\\' => delimiter.extend(chars.next()),
+                        '\'' | '"' => {
+                            for q in chars.by_ref() {
+                                if q == c {
+                                    break;
+                                }
+                                delimiter.push(q);
+                            }
+                        }
+                        c => delimiter.push(c),
+                    }
+                }
+                found.push((delimiter, strip));
+            }
+            _ => {}
+        }
+    }
+
+    found
+}
+
 /// Lines keep their newline: a continuation line ends with "\\\n" (or "\\\r\n").
-/// Cut it and paste the next line on it.
+/// Cut it and paste the next line on it. The lines of a here-document's body
+/// are left as they are (§2.7.4: a `\` + newline in a quoted one is text, and
+/// the expansion of an unquoted one removes it): they are found by a scan of
+/// the line that asks for them (`here_documents`).
 fn join_continuations(input: &[String]) -> Vec<String> {
     let mut lines = Vec::<String>::new();
+    // The here-documents whose body is being copied, the first one reading.
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    // The last line is a command line that a continuation can extend.
+    let mut joinable = false;
 
     for line in input {
-        let continued = lines.last_mut().and_then(|previous| {
+        if let Some((delimiter, strip_tabs)) = pending.first() {
+            let text = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            let text = text.strip_suffix('\n').unwrap_or(text);
+            if text.strip_suffix('\r').unwrap_or(text) == delimiter {
+                pending.remove(0);
+            }
+            lines.push(line.clone());
+            joinable = false;
+            continue;
+        }
+
+        let continued = lines.last_mut().filter(|_| joinable).and_then(|previous| {
             let cut = previous
                 .strip_suffix("\\\n")
                 .or_else(|| previous.strip_suffix("\\\r\n"))?
@@ -214,6 +348,12 @@ fn join_continuations(input: &[String]) -> Vec<String> {
                 previous.push_str(line);
             }
             None => lines.push(line.clone()),
+        }
+
+        let last = lines.last().expect("a line was just pushed");
+        joinable = true;
+        if !last.ends_with("\\\n") && !last.ends_with("\\\r\n") {
+            pending = here_documents(last);
         }
     }
 
@@ -236,6 +376,25 @@ pub struct Executor {
     /// forked child keeps the count, so a `break` in `( )` inside a loop stops
     /// the subshell's list, like in dash.
     loop_depth: usize,
+    /// The functions and dot scripts running in this process: what `return`
+    /// can leave. A forked child keeps the count (`(return 3)` ends the
+    /// subshell).
+    return_depth: usize,
+    /// How many of the contexts where `set -e` is ignored (§2.14 `set`) the
+    /// running command is inside: the condition of an `if`/`elif`/`while`/
+    /// `until`, a `!` pipeline, a command of an and-or list but the last. A
+    /// function body or a subshell called from one is inside too, and a forked
+    /// child keeps the count.
+    errexit_ignored: usize,
+    /// The pipe `SIGCHLD` writes to while an interactive shell with `set -b`
+    /// waits for a line ([`Executor::wait_for_input`]), made the first time.
+    notify_pipe: Option<(OwnedFd, OwnedFd)>,
+    /// The end-of-file conditions in a row an interactive shell with
+    /// `ignoreeof` has ignored.
+    eof_count: usize,
+    /// The status of an `exit` that happened where no status could carry it
+    /// up: in a trap action run while the shell waits for input.
+    exit_code: Option<i32>,
 }
 
 /// Where the shell reads its commands, a line at a time.
@@ -288,9 +447,14 @@ enum Redirection {
         fd: RawFd,
         kind: OpenKind,
         path: String,
+        /// `set -C` was on when the redirection was expanded: `>` may not
+        /// overwrite an existing regular file.
+        noclobber: bool,
     },
     /// `fd>&src`, `fd<&src`
     Dup { fd: RawFd, src: RawFd },
+    /// `fd<<word`: the expanded body, which the command reads from `fd`.
+    Here { fd: RawFd, body: String },
     /// `fd>&-`, `fd<&-`
     Close { fd: RawFd },
 }
@@ -305,58 +469,17 @@ struct SimpleCommand {
     envs: Vec<(String, String)>,
     /// The built-in the command name names, if any.
     builtin: Option<BuiltinDef>,
-}
-
-/// A redirection that cannot be set up; the command is not run.
-// TODO: handled by the application's error handler (TODO.md §10).
-#[derive(Debug)]
-enum RedirectError {
-    Open {
-        filename: String,
-        err: io::Error,
-    },
-    BadFd(RawFd),
-    /// The word of `>&`/`<&` is neither an fd nor `-`, or a target word gives
-    /// no field or more than one (`>$EMPTY`).
-    BadTarget(String),
-    /// The redirections could not be applied to the shell (`RedirectGuard`).
-    Apply(io::Error),
-}
-
-/// An error that stops a command before it runs, sorted like §2.8.1, whose
-/// table decides what it does to a non-interactive shell
-/// (`Executor::command_error`).
-// TODO: handled by the application's error handler (TODO.md §10).
-#[derive(Debug)]
-enum CommandError {
-    /// Shall exit.
-    Expansion(ExpansionError),
-    /// A readonly variable assigned: shall exit.
-    Assignment(ReadonlyError),
-    /// Shall exit only for a special built-in (`for_utility`).
-    Redirect {
-        error: RedirectError,
-        special_builtin: bool,
-    },
-}
-
-impl fmt::Display for RedirectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Apply(err) => write!(f, "{}", nix::error_message(err)),
-            Self::Open { filename, err } => {
-                write!(f, "{filename}: {}", nix::error_message(err))
-            }
-            Self::BadFd(fd) => write!(f, "{fd}: Bad file descriptor"),
-            // Digits that don't fit an fd.
-            Self::BadTarget(word)
-                if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                write!(f, "{word}: Bad file descriptor")
-            }
-            Self::BadTarget(word) => write!(f, "{word}: ambiguous redirect"),
-        }
-    }
+    /// The source of the function the command name names, if any (never with
+    /// a `builtin`: §2.9.1 puts the functions between the special and the
+    /// regular built-ins).
+    function: Option<Rc<str>>,
+    /// Run by `command` (§2.9.1): no function was looked at and a special
+    /// built-in has lost its special properties.
+    plain: bool,
+    /// `command -p`: the program is searched in the default `PATH`.
+    default_path: bool,
+    /// Where the program is, when it was searched in `PATH` (`resolve`).
+    resolved: Option<PathBuf>,
 }
 
 /// Prepares the redirections of a command in the parent: opens the files and
@@ -453,8 +576,13 @@ unsafe impl Sync for ApplyerPtr {}
 impl RedirectController {
     fn add_redirect(&mut self, redirect: &Redirection) -> Result<(), RedirectError> {
         match redirect {
-            Redirection::File { fd, kind, path } => {
-                let file = self.open(*kind, path)?;
+            Redirection::File {
+                fd,
+                kind,
+                path,
+                noclobber,
+            } => {
+                let file = self.open(*kind, path, *noclobber)?;
                 let dst = *fd;
 
                 self.ops.push(RedirectOp::Dup {
@@ -480,6 +608,17 @@ impl RedirectController {
                 self.ops.push(RedirectOp::Dup { src, dst: fd });
                 self.redirected.insert(fd, true);
             }
+            Redirection::Here { fd, body } => {
+                let file = self.here_document(body)?;
+                let dst = *fd;
+
+                self.ops.push(RedirectOp::Dup {
+                    src: file.as_raw_fd(),
+                    dst,
+                });
+                self.files.push(file);
+                self.redirected.insert(dst, true);
+            }
             &Redirection::Close { fd } => {
                 self.ops.push(RedirectOp::Close(fd));
                 self.redirected.insert(fd, false);
@@ -489,12 +628,27 @@ impl RedirectController {
         Ok(())
     }
 
-    fn open(&self, kind: OpenKind, path: &str) -> Result<OwnedFd, RedirectError> {
+    /// Open the file of a redirection. With `noclobber` (`set -C`, §2.7.2) `>`
+    /// creates the file exclusively (`O_EXCL`), so it fails when something
+    /// exists there; like dash and bash an existing file that is not a regular
+    /// one (`/dev/null`, a fifo) is opened without truncating it. `>|` and
+    /// `>>` are not affected.
+    fn open(&self, kind: OpenKind, path: &str, noclobber: bool) -> Result<OwnedFd, RedirectError> {
         let mut options = File::options();
 
         match kind {
             OpenKind::Read => options.read(true),
-            OpenKind::Replace => options.create(true).write(true).truncate(true),
+            OpenKind::Replace if noclobber => {
+                let special = fs::metadata(path).is_ok_and(|meta| !meta.is_file());
+                if special {
+                    options.write(true)
+                } else {
+                    options.create_new(true).write(true)
+                }
+            }
+            OpenKind::Replace | OpenKind::Clobber => {
+                options.create(true).write(true).truncate(true)
+            }
             OpenKind::Append => options.create(true).append(true),
             OpenKind::Rw => options.create(true).read(true).write(true),
         };
@@ -507,18 +661,46 @@ impl RedirectController {
             Err(err) => return Err(RedirectError::Open { filename, err }),
         };
 
-        // Keep the file off every fd the command names: a later redirection
-        // could replace it before it is dup'd (`10>&1 11>a`, `4>a 3>b`). The fd
-        // `open` returned is kept when it is already above them. The copy is
-        // close-on-exec like the original, only the dup2'd fds reach the program.
+        self.above_floor(file.into())
+            .map_err(|err| RedirectError::Open { filename, err })
+    }
+
+    /// Keep a file off every fd the command names: a later redirection could
+    /// replace it before it is dup'd (`10>&1 11>a`, `4>a 3>b`). The fd is kept
+    /// when it is already above them. The copy is close-on-exec like the
+    /// original, only the dup2'd fds reach the program.
+    fn above_floor(&self, file: OwnedFd) -> io::Result<OwnedFd> {
         if file.as_raw_fd() >= self.floor {
-            return Ok(file.into());
+            return Ok(file);
         }
 
-        match nix::dup_cloexec(file.as_raw_fd(), self.floor) {
-            Ok(fd) => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
-            Err(err) => Err(RedirectError::Open { filename, err }),
-        }
+        let fd = nix::dup_cloexec(file.as_raw_fd(), self.floor)?;
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// The fd a command reads the body of a here-document from (§2.7.4), at
+    /// its start. The shell writes the body itself, before the command runs,
+    /// so it must not wait for a reader: a body that fits the pipe (`PIPE_BUF`,
+    /// 4096 bytes, which POSIX guarantees a pipe holds) goes through one; a
+    /// bigger one is written to a temporary file, unlinked at once, and
+    /// rewound. dash writes a bigger body from a forked process; the file
+    /// needs no process to reap, and no `SIGPIPE` if the command doesn't read
+    /// it all.
+    fn here_document(&self, body: &str) -> Result<OwnedFd, RedirectError> {
+        let fail = RedirectError::HereDocument;
+
+        let file = if body.len() <= libc::PIPE_BUF {
+            let (read, write) = nix::pipe_cloexec().map_err(fail)?;
+            File::from(write).write_all(body.as_bytes()).map_err(fail)?;
+            read
+        } else {
+            let mut file = nix::temp_file().map_err(fail)?;
+            file.write_all(body.as_bytes()).map_err(fail)?;
+            file.rewind().map_err(fail)?;
+            file.into()
+        };
+
+        self.above_floor(file).map_err(fail)
     }
 
     fn get_applyer(&self) -> RedirectionApplyer {
@@ -559,6 +741,7 @@ impl RedirectController {
         let (target, source) = match *redirect {
             Redirection::File { fd, .. } => (fd, None),
             Redirection::Dup { fd, src } => (fd, Some(src)),
+            Redirection::Here { fd, .. } => (fd, None),
             Redirection::Close { fd } => (fd, None),
         };
 
@@ -566,69 +749,10 @@ impl RedirectController {
     }
 }
 
-/// The input could not be parsed; the error is already reported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SyntaxError;
-
-impl CommandError {
-    /// The error of a command whose utility is `builtin`: a redirection error
-    /// on a special built-in shall exit.
-    fn for_utility(self, builtin: Option<BuiltinDef>) -> Self {
-        match self {
-            Self::Redirect { error, .. } => Self::Redirect {
-                error,
-                special_builtin: builtin.is_some_and(|def| def.kind == Kind::Special),
-            },
-            e => e,
-        }
-    }
-
-    /// What it does to a non-interactive shell (§2.8.1).
-    fn shall_exit(&self) -> bool {
-        match self {
-            Self::Expansion(_) | Self::Assignment(_) => true,
-            Self::Redirect {
-                special_builtin, ..
-            } => *special_builtin,
-        }
-    }
-}
-
-impl fmt::Display for CommandError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Expansion(e) => write!(f, "{e}"),
-            Self::Assignment(e) => write!(f, "{e}"),
-            Self::Redirect { error, .. } => write!(f, "{error}"),
-        }
-    }
-}
-
-impl From<ExpansionError> for CommandError {
-    fn from(e: ExpansionError) -> Self {
-        Self::Expansion(e)
-    }
-}
-
-impl From<ReadonlyError> for CommandError {
-    fn from(e: ReadonlyError) -> Self {
-        Self::Assignment(e)
-    }
-}
-
-impl From<RedirectError> for CommandError {
-    fn from(error: RedirectError) -> Self {
-        Self::Redirect {
-            error,
-            special_builtin: false,
-        }
-    }
-}
-
 impl Input {
     /// A script file, read whole. The error is the message and the exit
     /// status: 127 when it doesn't exist (sh, "Exit Status"), 126 otherwise.
-    fn script(path: &Path) -> Result<Self, (String, i32)> {
+    fn script(path: &Path) -> Result<Self, Error> {
         // TODO: this is completely wrong, a file cannot be read whole, but one line at the time,
         // this will prevenet enermous memory usages in case the file is too long. Find another
         // solution later
@@ -639,25 +763,22 @@ impl Input {
             } else {
                 126
             };
-            (format!("{shown}: {}", nix::error_message(&e)), code)
+            Error::new(code, format!("{shown}: {}", nix::error_message(&e)))
         })?;
         let text = String::from_utf8(bytes)
-            .map_err(|_| (format!("{shown}: cannot execute binary file"), 126))?;
+            .map_err(|_| Error::new(126, format!("{shown}: cannot execute binary file")))?;
 
         let lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
         Ok(Self::Lines(lines.into_iter()))
     }
 
-    /// The next line, with its newline; `None` at the end.
+    /// The next line, with its newline; `None` at the end. From the standard
+    /// input it takes no byte past the newline (`nix::read_line`), so a command
+    /// that reads the input (`read`, `head -n1`) sees the rest, and `exec <file`
+    /// moves the commands to the file (sh, INPUT FILES).
     fn read_line(&mut self) -> io::Result<Option<String>> {
         match self {
-            Self::Stdin => {
-                let mut line = String::with_capacity(512);
-                match io::stdin().read_line(&mut line)? {
-                    0 => Ok(None),
-                    _ => Ok(Some(line)),
-                }
-            }
+            Self::Stdin => nix::read_line(libc::STDIN_FILENO),
             Self::Lines(lines) => Ok(lines.next()),
         }
     }
@@ -798,9 +919,9 @@ impl Executor {
             Source::Command(command) => (Input::Lines(Vec::new().into_iter()), Some(command)),
             Source::Script(path) => match Input::script(&path) {
                 Ok(input) => (input, None),
-                Err((message, code)) => {
-                    eprintln!("rush: {message}");
-                    return code;
+                Err(error) => {
+                    error.eprint();
+                    return error.status();
                 }
             },
         };
@@ -809,30 +930,117 @@ impl Executor {
         let mut executor = Self {
             input,
             input_buffer: Vec::new(),
-            shell: Shell::new(may_be_interactive, invocation.name, invocation.positional),
+            shell: Shell::new(
+                may_be_interactive,
+                invocation.interactive,
+                invocation.name,
+                invocation.positional,
+            ),
             jobs: JobTable::default(),
             cmdsub_status: None,
             loop_depth: 0,
+            return_depth: 0,
+            errexit_ignored: 0,
+            notify_pipe: None,
+            eof_count: 0,
+            exit_code: None,
         };
 
+        // A `-m` without a terminal is a warning, like in dash: the option stays
+        // off and the shell goes on.
         for (opt, on) in invocation.options {
             if let Err(message) = executor.shell.set_option(opt, on) {
-                eprintln!("rush: {message}");
-                return 2;
+                Error::from(message).eprint();
             }
+        }
+
+        // `HISTFILE`: the history of the earlier sessions.
+        if executor.shell.is_interactive
+            && let Some(path) = executor.shell.env.get("HISTFILE").filter(|p| !p.is_empty())
+        {
+            let size = executor
+                .shell
+                .env
+                .get("HISTSIZE")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(crate::history::History::DEFAULT_SIZE);
+            executor
+                .shell
+                .history
+                .load(std::path::Path::new(path), size);
         }
 
         match command {
             // The whole string at once, so a quote can span its lines.
             Some(command) => {
-                if executor.execute_str(&command).is_err() {
-                    executor.shell.last_status = ExecStatus::SYNTAX_ERROR.code();
+                executor.echo_input(&command);
+                match executor.run_str(&command) {
+                    ExecStatus::Exit(code) => executor.exit_code = Some(code),
+                    status => executor.shell.last_status = status.code(),
                 }
             }
             None => executor.run(),
         }
 
-        executor.shell.last_status
+        // The end of the input, or an `exit`: the status of the last command
+        // (`$?`), or the one of the `exit`.
+        let status = executor.exit_code.unwrap_or(executor.shell.last_status);
+        if executor.shell.is_interactive
+            && let Some(path) = executor.shell.env.get("HISTFILE").filter(|p| !p.is_empty())
+        {
+            let path = std::path::PathBuf::from(path);
+            let _ = executor.shell.history.save(&path);
+        }
+        executor.finish(ExecStatus::Exited(status))
+    }
+
+    /// The end of a process that ran shell code (the shell, or a forked
+    /// child): the EXIT trap runs, set in this process (a subshell resets the
+    /// traps, §2.12), with `$?` the status that is leaving. The code is the
+    /// one of `status` (an `exit`, a failed `set -e` command, a fatal error),
+    /// or the one of an `exit` in the trap. The trap runs once: it is taken
+    /// out, so an `exit` in it doesn't run it again.
+    fn finish(&mut self, status: ExecStatus) -> i32 {
+        let mut code = status.code();
+
+        if let Some(TrapAction::Command(action)) = self.shell.traps.remove(&TrapCondition::Exit) {
+            self.shell.last_status = code;
+
+            if let ExecStatus::Exit(exit) = self.run_str(&action) {
+                code = exit;
+            }
+        }
+
+        let _ = io::stdout().flush();
+        code
+    }
+
+    /// Run the commands trapped on the signals that arrived since the last
+    /// time (§2.11, §2.14 `trap`): between commands, after a foreground job
+    /// returns and while the shell waits for input. `$?` is the same after
+    /// each action as before it. A signal without a command trap (the
+    /// `SIGCHLD` of `set -b`) is dropped. An `exit` or `return` in an action
+    /// is the status of the result (`Some`), which the caller carries up. Gives
+    /// also how many actions ran.
+    fn run_traps(&mut self) -> (usize, Option<ExecStatus>) {
+        let mut ran = 0;
+
+        for sig in nix::take_pending() {
+            let Some(TrapAction::Command(action)) =
+                self.shell.traps.get(&TrapCondition::Signal(sig)).cloned()
+            else {
+                continue;
+            };
+
+            ran += 1;
+            let status = self.shell.last_status;
+            if let done @ (ExecStatus::Exit(_) | ExecStatus::Return(_)) = self.run_str(&action) {
+                return (ran, Some(done));
+            }
+            self.shell.last_status = status;
+        }
+
+        (ran, None)
     }
 
     /// Run a built-in in the current process: the shell, or the child a pipeline
@@ -857,11 +1065,13 @@ impl Executor {
             .envs
             .iter()
             .map(|(name, value)| (name.as_str(), value.clone()));
-        let temporary = match def.kind {
+        // `command` takes the special properties away (§2.9.1).
+        let kind = if cmd.plain { Kind::Regular } else { def.kind };
+        let temporary = match kind {
             Kind::Special => {
                 for (name, value) in assignments {
                     if let Err(e) = self.shell.env.assign(name, value) {
-                        return Self::fail(e, self.exits(false));
+                        return self.handle(e.into(), false);
                     }
                 }
                 Vec::new()
@@ -877,10 +1087,10 @@ impl Executor {
         let result = {
             // Restored when the block ends, before the result is carried out:
             // the shell code of `eval` doesn't see a regular built-in's prefixes.
-            let exit = self.exits(false);
+            let scope = self.scope(false);
             let mut shell = match self.shell.set_temporarily(temporary) {
                 Ok(shell) => shell,
-                Err(e) => return Self::fail(e, exit),
+                Err(e) => return Self::fail(e.into(), scope),
             };
 
             let bi = Builtin {
@@ -895,91 +1105,98 @@ impl Executor {
             builtin::run(def.run, bi)
         };
 
+        // What failed is an error of this utility, a special built-in's unless
+        // `command` ran it. `builtin::run` already reported it.
+        let special = kind == Kind::Special;
         match result {
-            Err(code) => self.builtin_error(def.kind, code),
+            Err(error) => self.carry_out(&error.in_utility(special), false),
             Ok(Status::Exited(code)) => ExecStatus::Exited(code),
+            // `fg` on a job that was killed by SIGINT or stopped again: like a
+            // foreground job, it stops the lists and loops around it.
+            Ok(Status::Signaled(sig)) => ExecStatus::Signaled(sig),
+            Ok(Status::Stopped(sig)) => ExecStatus::Stopped(sig),
             Ok(Status::Eval(program)) => match self.execute_str(&program) {
                 // `eval` of something that can't be parsed: an error of `eval`.
-                Err(SyntaxError) => self.builtin_error(def.kind, ExecStatus::SYNTAX_ERROR.code()),
+                Err(error) => self.handle(error.in_utility(special), false),
                 // A jump in it goes on to its loop (`eval break`).
                 Ok(status) => status,
             },
             Ok(Status::Exec(argv)) => {
                 let has_command = !argv.is_empty();
-                let exit = self.exec(&cmd.envs, &argv, redirections);
-
                 // `exec` returns from a command only when it could not run it:
                 // "exec shall not return to the shell", so a non-interactive one
                 // exits with its status (127, 126).
-                if has_command {
-                    self.builtin_error(def.kind, exit.code())
-                } else {
-                    exit
+                match self.exec(&cmd.envs, &argv, redirections) {
+                    Ok(status) => status,
+                    Err(error) => {
+                        debug_assert!(has_command);
+                        self.handle(error.in_utility(special), false)
+                    }
                 }
             }
-            // Leave the current process: the shell itself, or the forked child of
-            // a pipeline command, a subshell, `&` or `$(...)`.
-            // TODO: unwind instead, for the EXIT trap (BUILTINS.md 0.2).
-            Ok(Status::Exit(code)) => Self::exit_shell(code),
+            // Leave the current process (the shell itself, or the forked child of
+            // a pipeline command, a subshell, `&` or `$(...)`): a status that
+            // unwinds to its top, where the EXIT trap runs.
+            Ok(Status::Exit(code)) => ExecStatus::Exit(code),
             Ok(Status::Break(n)) => self.jump(LoopControl::Break(n)),
             Ok(Status::Continue(n)) => self.jump(LoopControl::Continue(n)),
-            // TODO: unwind the functions and dot scripts. No built-in returns it
-            // yet.
-            Ok(Status::Return(code)) => ExecStatus::Exited(code),
+            Ok(Status::Return(code)) => self.return_from(code),
+            Ok(Status::Source(program)) => {
+                match self.run_scope(|executor| executor.execute_str(&program)) {
+                    // Like `eval`: an error of `.`.
+                    Err(error) => self.handle(error.in_utility(special), false),
+                    Ok(status) => Self::leave_scope(status),
+                }
+            }
         }
     }
 
-    /// A built-in failed with an error. An error of a special built-in exits a
-    /// non-interactive shell (§2.8.1), which includes every forked child: there
-    /// "the shell shall exit from the subshell environment", and the shell that
-    /// started it goes on. Otherwise it is only the status.
-    // TODO: handled by the application's error handler (TODO.md §10).
-    fn builtin_error(&self, kind: Kind, code: i32) -> ExecStatus {
-        if kind == Kind::Special && self.exits(false) {
-            Self::exit_shell(code);
+    /// The state the consequence of an error depends on (`Error::outcome`);
+    /// `in_child` for a command of a pipeline of more than one command.
+    fn scope(&self, in_child: bool) -> Scope {
+        Scope {
+            interactive: self.shell.is_interactive,
+            in_child,
         }
-        ExecStatus::Exited(code)
     }
 
-    /// An error stopped a command before it ran: report it and carry out what
-    /// §2.8.1 says it does. An expansion or a variable assignment error exits a
-    /// non-interactive shell, a redirection error only on a special built-in
-    /// (`special_builtin`); see [`Executor::exits`] for `in_child`. Otherwise
-    /// the command fails with 1.
-    // TODO: handled by the application's error handler (TODO.md §10).
-    fn command_error(&self, e: CommandError, in_child: bool) -> CommandRun {
-        let exit = e.shall_exit() && self.exits(in_child);
-        CommandRun::Done(Self::fail(e, exit))
+    /// An error that stopped a command: the one place where it is reported and
+    /// its consequence carried out. §2.8.1 decides (the table is in
+    /// `crate::error`): the error exits the shell (the status `Exit` unwinds to
+    /// the top, which runs the EXIT trap), or only gives the command its status.
+    /// A forked child is never interactive, so there it ends the child and the
+    /// shell that started it goes on.
+    fn handle(&self, error: Error, in_child: bool) -> ExecStatus {
+        Self::fail(error, self.scope(in_child))
     }
 
-    /// An error that "shall exit" (§2.8.1) exits a non-interactive shell, but
-    /// not when the command runs in a subshell environment of its own
-    /// (`in_child`: a command of a pipeline, whose parent reports the error),
-    /// which only fails. A forked child is never interactive: the error ends
-    /// it, and the shell that started it goes on.
-    // TODO: handled by the application's error handler (TODO.md §10).
-    fn exits(&self, in_child: bool) -> bool {
-        !self.shell.is_interactive && !in_child
+    /// [`handle`](Self::handle) as an associated function, for the callers
+    /// that hold a borrow of the shell (`TempVarsGuard`): they take the
+    /// [`scope`](Self::scope) first.
+    fn fail(error: Error, scope: Scope) -> ExecStatus {
+        error.eprint();
+        Self::outcome(&error, scope)
     }
 
-    /// Report an error, then end the current process with 1 when `exit`, or
-    /// give the status 1.
-    ///
-    /// Not a method: it is also called while a
-    /// [`TempVarsGuard`](crate::shell::TempVarsGuard) borrows the shell.
-    // TODO: handled by the application's error handler (TODO.md §10).
-    fn fail(message: impl fmt::Display, exit: bool) -> ExecStatus {
-        eprintln!("rush: {message}");
-        if exit {
-            Self::exit_shell(1);
+    /// The consequence of an error that is already reported (a built-in
+    /// reports its own, on its stderr).
+    fn carry_out(&self, error: &Error, in_child: bool) -> ExecStatus {
+        Self::outcome(error, self.scope(in_child))
+    }
+
+    fn outcome(error: &Error, scope: Scope) -> ExecStatus {
+        let outcome = error.outcome(scope);
+        if outcome.exit {
+            ExecStatus::Exit(outcome.status)
+        } else {
+            ExecStatus::Exited(outcome.status)
         }
-        ExecStatus::FAILURE
     }
 
-    /// End the current process (the shell, or a forked child) with `code`.
-    fn exit_shell(code: i32) -> ! {
-        let _ = io::stdout().flush();
-        nix::_exit(code)
+    /// An error stopped a command before it ran (an expansion, an assignment or
+    /// a redirection): [`handle`](Self::handle) as the result of the command.
+    fn command_error(&self, error: Error, in_child: bool) -> CommandRun {
+        CommandRun::Done(self.handle(error, in_child))
     }
 
     /// Spawn an external command. When it cannot be spawned the error is reported
@@ -992,7 +1209,16 @@ impl Executor {
                 Err(e) => return self.command_error(e.into(), state.in_pipeline),
             };
 
-        let mut command = process::Command::new(&cmd.program);
+        // `command -p` doesn't look at the `PATH` of the shell.
+        if cmd.default_path && cmd.resolved.is_none() && !cmd.program.contains('/') {
+            let missing = io::Error::from(io::ErrorKind::NotFound);
+            return self.command_error(Error::spawn(&cmd.program, &missing), false);
+        }
+
+        let program = cmd.resolved.as_deref().unwrap_or(Path::new(&cmd.program));
+        let mut command = process::Command::new(program);
+        // The program knows itself by the name it was run with.
+        command.arg0(&cmd.program);
         command.args(&cmd.arguments);
 
         self.set_command_env(&mut command, &cmd.envs);
@@ -1001,11 +1227,20 @@ impl Executor {
         // command of the pipeline becomes the leader (0 = use its own pid).
         // `spawn()` returns only after the child exec'd, so the group is already
         // set when the parent continues: no setpgid race with the child.
-        if self.shell.is_interactive {
-            command.process_group(state.pipeline_pgid.map_or(0, Pid::as_raw));
+        if self.shell.ignores_job_signals() {
+            let job_control = self.shell.job_control();
+            if job_control {
+                command.process_group(state.pipeline_pgid.map_or(0, Pid::as_raw));
+            }
 
             let terminal = self.shell.terminal;
-            let is_foreground = state.is_foreground;
+            let is_foreground = state.is_foreground && job_control;
+            // The signals the program gets back as default: not the ones the
+            // user ignores (`trap '' INT`), which stay ignored across exec.
+            let defaults: Vec<Signal> = JOB_CONTROL_SIGNALS
+                .into_iter()
+                .filter(|&sig| !self.shell.keeps_ignored(sig))
+                .collect();
 
             // Registered before the redirections, which could replace the fds.
             // SAFETY: only async-signal-safe syscalls, no allocations.
@@ -1022,7 +1257,7 @@ impl Executor {
                     }
 
                     // Ignored signals stay ignored across exec: undo the shell's.
-                    for sig in JOB_CONTROL_SIGNALS {
+                    for &sig in &defaults {
                         nix::signal(sig, SigHandler::Default)?;
                     }
 
@@ -1072,14 +1307,14 @@ impl Executor {
 
         let mut child = match spawn_result {
             Ok(child) => child,
-            Err(e) => return CommandRun::Done(spawn_failure(&cmd.program, &e)),
+            Err(e) => return self.command_error(Error::spawn(&cmd.program, &e), false),
         };
         let pid = Pid::from_raw(child.id() as i32);
 
         // A non-interactive shell does no job control: the children stay in the
         // shell's process group. Otherwise the first child of the pipeline leads
         // the group with its pid.
-        let pgid = if self.shell.is_interactive {
+        let pgid = if self.shell.job_control() {
             state.pipeline_pgid.unwrap_or(pid)
         } else {
             self.shell.pgid
@@ -1105,18 +1340,18 @@ impl Executor {
 
     /// `exec`: without a command, keep the redirections in the current process;
     /// otherwise replace the process with the command. Returns only when the
-    /// command could not be run, after putting the process back as it was. In a
+    /// command could not be run (the error, to report), after putting the process back as it was. In a
     /// forked child (a pipeline command) this affects only the child.
     fn exec(
         &self,
         envs: &[(String, String)],
         argv: &[String],
         redirections: RedirectGuard,
-    ) -> ExecStatus {
+    ) -> Result<ExecStatus, Error> {
         // TODO: review the code flow
         let Some((program, arguments)) = argv.split_first() else {
             redirections.keep();
-            return ExecStatus::SUCCESS;
+            return Ok(ExecStatus::SUCCESS);
         };
 
         // What the shell already wrote goes where it was meant to.
@@ -1136,13 +1371,13 @@ impl Executor {
         // Put the fds back before reporting.
         drop(redirections);
 
-        spawn_failure(program, &err)
+        Err(Error::spawn(program, &err))
     }
 
     /// Set the handling of the signals an interactive shell ignores.
     fn set_job_control_signals(&self, handler: SigHandler) {
         // TODO: review how this is used, check if the signlas can be used as rust struct
-        if !self.shell.is_interactive {
+        if !self.shell.ignores_job_signals() {
             return;
         }
 
@@ -1189,7 +1424,7 @@ impl Executor {
             Output::Pipe => match io::pipe() {
                 Ok((reader, writer)) => (Some(OwnedFd::from(reader)), Some(OwnedFd::from(writer))),
                 Err(e) => {
-                    eprintln!("rush: pipe: {}", nix::error_message(&e));
+                    Error::system("pipe", &e).eprint();
                     return CommandRun::Done(ExecStatus::FAILURE);
                 }
             },
@@ -1218,12 +1453,16 @@ impl Executor {
                 let status = panic::catch_unwind(AssertUnwindSafe(|| body(self)))
                     .unwrap_or(ExecStatus::FAILURE);
 
+                // The EXIT trap set in the child, if any.
+                let code =
+                    panic::catch_unwind(AssertUnwindSafe(|| self.finish(status))).unwrap_or(1);
+
                 let _ = io::stdout().flush();
-                nix::_exit(status.code());
+                nix::_exit(code);
             }
             Ok(ForkResult::Parent(pid)) => pid,
             Err(e) => {
-                eprintln!("rush: fork: {}", nix::error_message(&e));
+                Error::system("fork", &e).eprint();
                 return CommandRun::Done(ExecStatus::FAILURE);
             }
         };
@@ -1231,7 +1470,7 @@ impl Executor {
         // The parent's copies of `stdin`, `stdout` and the redirected files are
         // closed when they go out of scope: only the child needs them.
 
-        let pgid = if self.shell.is_interactive && spawn_type != SpawnType::CmdSub {
+        let pgid = if self.shell.job_control() && spawn_type != SpawnType::CmdSub {
             let pgid = pipeline_pgid.unwrap_or(pid);
 
             // Unlike `Command::spawn`, `fork` returns before the child ran: it may
@@ -1239,7 +1478,10 @@ impl Executor {
             match nix::setpgid(pid, pgid) {
                 // The child already exited: it set its group itself.
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(e) => eprintln!("rush: setpgid({}, {}): {e}", pid.as_raw(), pgid.as_raw()),
+                Err(e) => {
+                    Error::system(format!("setpgid({}, {})", pid.as_raw(), pgid.as_raw()), &e)
+                        .eprint()
+                }
                 Ok(()) => {}
             }
 
@@ -1247,7 +1489,7 @@ impl Executor {
                 && spawn_type != SpawnType::Async
                 && let Err(e) = nix::tcsetpgrp(self.shell.terminal, pgid)
             {
-                eprintln!("rush: tcsetpgrp({}): {e}", pgid.as_raw());
+                Error::system(format!("tcsetpgrp({})", pgid.as_raw()), &e).eprint();
             }
 
             pgid
@@ -1272,30 +1514,50 @@ impl Executor {
         stdout: Option<OwnedFd>,
         redirect_controller: RedirectController,
     ) {
+        // A subshell resets the traps that are not ignored (§2.12): the
+        // signals the parent caught get their default disposition (or the
+        // shell's own for the job-control ones, settled below), the ignored
+        // ones stay ignored, and the signals the parent caught but didn't
+        // handle yet are not the child's.
+        self.shell.reset_traps();
+        nix::clear_pending();
+        nix::set_wake_fd(None);
+
         // TODO: what is this mess?
-        if self.shell.is_interactive && spawn_type == SpawnType::CmdSub {
+        if self.shell.ignores_job_signals() && spawn_type == SpawnType::CmdSub {
             // In the shell's group, with the job-control signals still ignored.
             for sig in [Signal::SIGINT, Signal::SIGQUIT] {
-                let _ = nix::signal(sig, SigHandler::Default);
+                if !self.shell.keeps_ignored(sig) {
+                    let _ = nix::signal(sig, SigHandler::Default);
+                }
             }
-        } else if self.shell.is_interactive {
+        } else if self.shell.ignores_job_signals() {
             // Same as a command's `pre_exec`: join the job's group, take the
             // terminal while SIGTTOU is still ignored, restore the signals.
-            let _ = nix::setpgid(Pid::from_raw(0), pipeline_pgid.unwrap_or(Pid::from_raw(0)));
+            if self.shell.job_control() {
+                let _ = nix::setpgid(Pid::from_raw(0), pipeline_pgid.unwrap_or(Pid::from_raw(0)));
 
-            if is_foreground && spawn_type != SpawnType::Async {
-                let _ = nix::tcsetpgrp(self.shell.terminal, nix::getpgrp());
+                if is_foreground && spawn_type != SpawnType::Async {
+                    let _ = nix::tcsetpgrp(self.shell.terminal, nix::getpgrp());
+                }
             }
 
+            // The ones ignored by the user (`trap '' INT`) stay ignored.
             for sig in JOB_CONTROL_SIGNALS {
-                let _ = nix::signal(sig, SigHandler::Default);
+                if !self.shell.keeps_ignored(sig) {
+                    let _ = nix::signal(sig, SigHandler::Default);
+                }
             }
-        } else if spawn_type == SpawnType::Async {
+        }
+        if spawn_type == SpawnType::Async && !self.shell.job_control() {
             // Without job control Ctrl-C reaches every process of the shell's
             // group: the background ones must not die with the foreground job.
-            for sig in [Signal::SIGINT, Signal::SIGQUIT] {
+            // Like any signal ignored on entry, they can't be trapped there.
+            let sigs = [Signal::SIGINT, Signal::SIGQUIT];
+            for sig in sigs {
                 let _ = nix::signal(sig, SigHandler::Ignore);
             }
+            self.shell.ignore_at_start(&sigs);
         }
 
         let stdio = [(stdin, libc::STDIN_FILENO), (stdout, libc::STDOUT_FILENO)];
@@ -1303,13 +1565,13 @@ impl Executor {
             if let Some(fd) = fd
                 && let Err(e) = dup2_raw(fd.as_raw_fd(), target)
             {
-                eprintln!("rush: dup2: {}", nix::error_message(&e));
+                Error::system("dup2", &e).eprint();
                 nix::_exit(1);
             }
         }
 
         if let Err(e) = redirect_controller.get_applyer().apply() {
-            eprintln!("rush: {}", nix::error_message(&e));
+            Error::from(e).eprint();
             nix::_exit(1);
         }
         // Close the original files: the child does not exec, close-on-exec
@@ -1324,8 +1586,7 @@ impl Executor {
         // `$(jobs -p)` list them. The copy is only a snapshot: the jobs are not
         // its children (waiting on them fails with ECHILD and they stay as they
         // were), and without job control `fg` and `bg` refuse to touch them.
-        self.shell.is_interactive = false;
-        self.shell.pgid = nix::getpgrp();
+        self.shell.leave_job_control();
     }
 
     /// A compound command with its redirections. A subshell has a process of
@@ -1342,7 +1603,10 @@ impl Executor {
     ) -> CommandRun {
         let redirections = match self.expand_redirects(redirections) {
             Ok(redirections) => redirections,
-            Err(e) => return self.command_error(e, state.in_pipeline),
+            Err(e) => {
+                let e = e.in_context(RedirectContext::Compound);
+                return self.command_error(e, state.in_pipeline);
+            }
         };
 
         // `fork_child` applies the redirections to the child.
@@ -1354,7 +1618,10 @@ impl Executor {
 
         let guard = match RedirectGuard::open(&redirections, &mut self.shell) {
             Ok(guard) => guard,
-            Err(e) => return self.command_error(e.into(), false),
+            Err(e) => {
+                let e = Error::from(e).in_context(RedirectContext::Compound);
+                return self.command_error(e, false);
+            }
         };
 
         let status = self.compound_body(command);
@@ -1369,6 +1636,7 @@ impl Executor {
     /// a subshell).
     fn compound_body(&mut self, command: &CompoundCommand) -> ExecStatus {
         match command {
+            CompoundCommand::BraceGroup(group) => self.list(&group.list),
             CompoundCommand::Subshell(subshell) => self.list(&subshell.seq_list),
             CompoundCommand::If(clause) => self.if_clause(clause),
             CompoundCommand::For(clause) => self.for_clause(clause),
@@ -1392,7 +1660,7 @@ impl Executor {
         body: &List,
         else_part: Option<&ElsePart>,
     ) -> ExecStatus {
-        let status = self.list(condition);
+        let status = self.errexit_ignoring(|executor| executor.list(condition));
 
         // Interrupted (Ctrl-C): nothing else runs, like in an and-or list. A
         // `break`/`continue` in the condition leaves the `if` too.
@@ -1426,9 +1694,7 @@ impl Executor {
                 for word in words {
                     match expansion::fields(word, self) {
                         Ok(fields) => values.extend(fields),
-                        // TODO: handled by the application's error handler
-                        // (TODO.md §10).
-                        Err(e) => return Self::fail(e, self.exits(false)),
+                        Err(e) => return self.handle(e, false),
                     }
                 }
                 values
@@ -1440,9 +1706,8 @@ impl Executor {
 
         for value in values {
             // A readonly variable: a variable assignment error.
-            // TODO: handled by the application's error handler (TODO.md §10).
             if let Err(e) = executor.shell.env.assign(clause.name, value) {
-                return Self::fail(e, executor.exits(false));
+                return executor.handle(e.into(), false);
             }
 
             status = match loop_step(executor.list(&clause.body)) {
@@ -1462,8 +1727,7 @@ impl Executor {
     fn case_clause(&mut self, clause: &CaseClause) -> ExecStatus {
         let word = match expansion::text(&clause.word, self) {
             Ok(word) => word,
-            // TODO: handled by the application's error handler (TODO.md §10).
-            Err(e) => return Self::fail(e, self.exits(false)),
+            Err(e) => return self.handle(e, false),
         };
 
         for item in &clause.items {
@@ -1472,9 +1736,7 @@ impl Executor {
                 // `$(...)` in a later pattern doesn't run.
                 let pattern = match expansion::pattern(pattern, self) {
                     Ok(pattern) => pattern,
-                    // TODO: handled by the application's error handler
-                    // (TODO.md §10).
-                    Err(e) => return Self::fail(e, self.exits(false)),
+                    Err(e) => return self.handle(e, false),
                 };
 
                 if !pattern.matches(&word) {
@@ -1513,7 +1775,7 @@ impl Executor {
         let mut executor = self.enter_loop();
 
         loop {
-            let tested = match loop_step(executor.list(condition)) {
+            let tested = match loop_step(executor.errexit_ignoring(|e| e.list(condition))) {
                 LoopStep::Ran(tested) => tested,
                 // Back to the top: the condition again.
                 LoopStep::Next => continue,
@@ -1550,9 +1812,13 @@ impl Executor {
 
     /// `list &`: run the list in a forked shell without waiting for it.
     fn async_list(&mut self, op_list: &OpList) -> ExecStatus {
+        if self.shell.noexec() {
+            return ExecStatus::SUCCESS;
+        }
+
         let state = PipelineState {
             // POSIX: without job control an async list reads from /dev/null.
-            stdin: (!self.shell.is_interactive).then(dev_null).flatten(),
+            stdin: (!self.shell.job_control()).then(dev_null).flatten(),
             stdout: Output::Inherit,
             in_pipeline: false,
             is_foreground: false,
@@ -1565,6 +1831,11 @@ impl Executor {
 
         match fork_result {
             CommandRun::Spawned(Spawned { pid, pgid, .. }) => {
+                // Reap the jobs that finished: a script that starts many
+                // background jobs would otherwise keep them as zombies until
+                // its next top-level command.
+                self.reap_jobs();
+
                 // `$!`, and `$?` is 0: the status of an asynchronous list.
                 self.shell.last_async = Some(pid);
                 self.shell.last_status = 0;
@@ -1574,7 +1845,7 @@ impl Executor {
 
                 // Like dash and bash (and POSIX Issue 8): the job number and the
                 // pid, only when interactive.
-                if self.shell.is_interactive {
+                if self.shell.job_control() {
                     eprintln!("[{number}] {}", pid.as_raw());
                 }
                 ExecStatus::SUCCESS
@@ -1588,15 +1859,13 @@ impl Executor {
     fn command_output(&mut self, substitution: Substitution) -> Vec<u8> {
         let body = |executor: &mut Self| match substitution {
             Substitution::List(cmdsub) => executor.list(&cmdsub.seq_list),
-            Substitution::Backquoted(program) => executor
-                .execute_str(&program)
-                .unwrap_or(ExecStatus::SYNTAX_ERROR),
+            Substitution::Backquoted(program) => executor.run_str(&program),
         };
 
         let (mut reader, writer) = match io::pipe() {
             Ok(pipe) => pipe,
             Err(e) => {
-                eprintln!("rush: pipe: {}", nix::error_message(&e));
+                Error::system("pipe", &e).eprint();
                 self.cmdsub_status = Some(ExecStatus::FAILURE);
                 return Vec::new();
             }
@@ -1619,7 +1888,7 @@ impl Executor {
         // never exit.
         let mut output = Vec::new();
         if let Err(e) = reader.read_to_end(&mut output) {
-            eprintln!("rush: read: {}", nix::error_message(&e));
+            Error::system("read", &e).eprint();
         }
         drop(reader);
 
@@ -1630,7 +1899,7 @@ impl Executor {
                 match Waiter::wait_completed(JobBuilder::new().build(pgid, pid)) {
                     Ok(exit) => exit.into(),
                     Err(e) => {
-                        eprintln!("rush: wait: {e}");
+                        Error::system("wait", &e).eprint();
                         ExecStatus::FAILURE
                     }
                 }
@@ -1645,12 +1914,7 @@ impl Executor {
     /// The redirections with their words expanded: the file names, and the fds
     /// of `>&`/`<&`, which must be a number or `-`. The error is an expansion
     /// or a redirection error, never an assignment error.
-    // TODO: handled by the application's error handler (TODO.md §10), which
-    // would give this function a narrower error type.
-    fn expand_redirects(
-        &mut self,
-        redirects: &[Redirect],
-    ) -> Result<Vec<Redirection>, CommandError> {
+    fn expand_redirects(&mut self, redirects: &[Redirect]) -> Result<Vec<Redirection>, Error> {
         redirects
             .iter()
             .map(|redirect| match redirect {
@@ -1658,6 +1922,11 @@ impl Executor {
                     fd: file.redirect_fd,
                     kind: file.file_kind,
                     path: self.redirect_target(&file.filename)?,
+                    noclobber: self.shell.has_option(ShellOption::Noclobber),
+                }),
+                Redirect::Here(here) => Ok(Redirection::Here {
+                    fd: here.fd,
+                    body: expansion::heredoc(here, self)?,
                 }),
                 Redirect::Dup(dup) => {
                     let target = self.redirect_target(&dup.target)?;
@@ -1676,7 +1945,7 @@ impl Executor {
     }
 
     /// The word of a redirection, which must give exactly one field.
-    fn redirect_target(&mut self, word: &Word) -> Result<String, CommandError> {
+    fn redirect_target(&mut self, word: &Word) -> Result<String, Error> {
         expansion::target(word, self)?
             .ok_or_else(|| RedirectError::BadTarget(word.to_string()).into())
     }
@@ -1701,30 +1970,64 @@ impl Executor {
     ///
     /// `None` when step 2 gives no command name: the rest is done by
     /// [`assignments`](Self::assignments).
-    fn expand_command(
-        &mut self,
-        cmd: &UnsubCommand,
-    ) -> Result<Option<SimpleCommand>, CommandError> {
+    fn expand_command(&mut self, cmd: &UnsubCommand) -> Result<Option<SimpleCommand>, Error> {
         // Step 2.
-        let mut fields = Vec::new();
-        for word in iter::once(&cmd.program).chain(&cmd.arguments) {
-            fields.extend(expansion::fields(word, self)?);
+        let mut fields = expansion::fields(&cmd.program, self)?;
+        // The arguments of `export` and `readonly` are like assignments (tilde
+        // prefixes after the `=`), like in dash.
+        let declaration =
+            matches!(fields.as_slice(), [name] if name == "export" || name == "readonly");
+        for word in &cmd.arguments {
+            fields.extend(if declaration {
+                expansion::declaration(word, self)?
+            } else {
+                expansion::fields(word, self)?
+            });
         }
-        let mut fields = fields.into_iter();
+        // `command [-p] name args`: the utility is `name`, looked up without the
+        // functions.
+        let mut plain = false;
+        let mut default_path = false;
+        let mut skip = 0;
+        while fields.get(skip).is_some_and(|name| name == "command")
+            && !self.shell.functions.contains_key("command")
+            && let Some((operand, p)) = command_operand(&fields[skip..])
+        {
+            plain = true;
+            default_path |= p;
+            skip += operand;
+        }
+        let mut fields = fields.into_iter().skip(skip);
         let Some(program) = fields.next() else {
             return Ok(None);
         };
-        let builtin = builtin::find(&program);
+        // The command search (§2.9.1): a special built-in, a function, a regular
+        // built-in, a program in PATH (the last one by `simple_command`).
+        let mut builtin = builtin::find(&program);
+        let function = match builtin {
+            Some(def) if def.kind == Kind::Special => None,
+            _ if plain => None,
+            _ => self.shell.functions.get(&program).cloned(),
+        };
+        if function.is_some() {
+            builtin = None;
+        }
 
         // Step 3.
-        let redirections = self
-            .expand_redirects(&cmd.redirections)
-            .map_err(|e| e.for_utility(builtin))?;
+        let redirections = self.expand_redirects(&cmd.redirections).map_err(|e| {
+            // A redirection error on a special built-in shall exit (§2.8.1);
+            // `command` takes the property away.
+            let special = builtin.is_some_and(|def| def.kind == Kind::Special) && !plain;
+            e.in_context(special_context(special))
+        })?;
 
         // Step 4.
         let mut envs = Vec::with_capacity(cmd.envs.len());
         for var in &cmd.envs {
-            envs.push((var.key.to_string(), expansion::text(&var.value, self)?));
+            envs.push((
+                var.key.to_string(),
+                expansion::assignment(&var.value, self)?,
+            ));
         }
 
         Ok(Some(SimpleCommand {
@@ -1733,17 +2036,35 @@ impl Executor {
             redirections,
             envs,
             builtin,
+            function,
+            plain,
+            default_path,
+            resolved: None,
         }))
     }
 
     /// Run a simple command after its expansions: a built-in in the shell
     /// process, or in a forked child inside a pipeline; any other program is
     /// spawned.
-    fn run_simple_command(&mut self, cmd: SimpleCommand, state: PipelineState) -> CommandRun {
+    fn run_simple_command(&mut self, mut cmd: SimpleCommand, state: PipelineState) -> CommandRun {
+        let words = iter::once(&cmd.program).chain(&cmd.arguments);
+        self.trace(&cmd.envs, words);
+
+        if let Some(source) = &cmd.function {
+            return self.run_function(&cmd, source, state);
+        }
+
         match cmd.builtin {
             // The prefixes go to the program's environment only, but a readonly
             // one is an error all the same (§2.9.1): the program doesn't run.
             None => {
+                // The program is searched here, in the shell: the table of
+                // remembered locations (`hash`) is used and filled. Not with a
+                // `PATH=x` prefix, which is the `PATH` of this command only.
+                if !cmd.program.contains('/') && !cmd.envs.iter().any(|(name, _)| name == "PATH") {
+                    cmd.resolved =
+                        lookup::resolve(&mut self.shell, &cmd.program, cmd.default_path, true);
+                }
                 let readonly = cmd
                     .envs
                     .iter()
@@ -1766,9 +2087,130 @@ impl Executor {
             // are applied to the shell while it runs.
             Some(def) => match RedirectGuard::open(&cmd.redirections, &mut self.shell) {
                 Ok(guard) => CommandRun::Done(self.run_builtin(&cmd, def, guard)),
-                Err(e) => self.command_error(CommandError::from(e).for_utility(Some(def)), false),
+                Err(e) => {
+                    let special = def.kind == Kind::Special && !cmd.plain;
+                    self.command_error(Error::from(e).in_context(special_context(special)), false)
+                }
             },
         }
+    }
+
+    /// Call a function: in a forked child inside a pipeline like a built-in,
+    /// otherwise in the shell, with the redirections of the command applied
+    /// to it while it runs.
+    fn run_function(
+        &mut self,
+        cmd: &SimpleCommand,
+        source: &str,
+        state: PipelineState,
+    ) -> CommandRun {
+        if state.in_pipeline {
+            return self.fork_child(SpawnType::Subshell, state, &cmd.redirections, |executor| {
+                executor.call_function(cmd, source)
+            });
+        }
+
+        match RedirectGuard::open(&cmd.redirections, &mut self.shell) {
+            Ok(guard) => {
+                let status = self.call_function(cmd, source);
+                drop(guard);
+                CommandRun::Done(status)
+            }
+            Err(e) => {
+                let e = Error::from(e).in_context(RedirectContext::Function);
+                self.command_error(e, false)
+            }
+        }
+    }
+
+    /// Run a function's body (§2.9.5): the arguments are the positional
+    /// parameters during the call (`$0` stays), and the `VAR=x` prefixes are
+    /// set exported, both put back afterwards (like dash; a function that
+    /// changes a prefix variable loses the change). The status is the last
+    /// command's, or the `return`'s.
+    fn call_function(&mut self, cmd: &SimpleCommand, source: &str) -> ExecStatus {
+        let vars = cmd
+            .envs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone()));
+        let saved = match self.shell.set_vars(vars) {
+            Ok(saved) => saved,
+            Err(e) => return self.handle(e.into(), false),
+        };
+
+        let positional = mem::replace(&mut self.shell.positional, cmd.arguments.clone());
+        let status = self.run_scope(|executor| executor.run_text(source));
+        self.shell.positional = positional;
+        self.shell.restore_vars(saved);
+
+        Self::leave_scope(status)
+    }
+
+    /// Run `body` as a function or dot script, which `return` can leave: no
+    /// loop around it is enclosing for a `break` in it (§2.14 `break`: the
+    /// enclosing loops are the lexical ones), and `return_depth` counts it.
+    fn run_scope<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        let loops = mem::replace(&mut self.loop_depth, 0);
+        self.return_depth += 1;
+
+        let result = body(self);
+
+        self.return_depth -= 1;
+        self.loop_depth = loops;
+        result
+    }
+
+    /// The end of a function or dot script: a `return` arrives as the status
+    /// of the whole.
+    fn leave_scope(status: ExecStatus) -> ExecStatus {
+        match status {
+            ExecStatus::Return(code) => ExecStatus::Exited(code),
+            status => status,
+        }
+    }
+
+    /// `return code`: leave the function or dot script, which is a status on
+    /// its way up like a `break`'s. Outside both a non-interactive shell exits
+    /// with `code`, like dash (bash complains and goes on); an interactive one
+    /// only gives the status.
+    fn return_from(&self, code: i32) -> ExecStatus {
+        if self.return_depth > 0 {
+            return ExecStatus::Return(code);
+        }
+        if !self.shell.is_interactive {
+            return ExecStatus::Exit(code);
+        }
+        ExecStatus::Exited(code)
+    }
+
+    /// Parse the text of a function body (printed back by `Display`) and run
+    /// it, without the dump of the syntax tree `execute_lines` does.
+    fn run_text(&mut self, text: &str) -> ExecStatus {
+        let tokenizer = BufTokenizer::from_text(text);
+
+        match SyntaxTree::parse(&tokenizer) {
+            Ok(program) => self.program(&program),
+            // It parsed when it was defined: only a bug gets here.
+            Err(error) => self.handle(error.into(), false),
+        }
+    }
+
+    /// Define a function (§2.9.5): the source of its body is kept, a later
+    /// definition of the name replaces it. Inside a pipeline it is a no-op, like
+    /// an assignment: the definition would only live in the command's process.
+    fn define_function(
+        &mut self,
+        definition: &FunctionDefinition,
+        in_pipeline: bool,
+    ) -> ExecStatus {
+        if !in_pipeline {
+            let source = Rc::from(definition.body_text());
+            self.shell
+                .functions
+                .insert(definition.name.to_string(), source);
+        }
+
+        ExecStatus::SUCCESS
     }
 
     /// A command without a command name (`a=1 b=2`, or words that expand to
@@ -1793,7 +2235,7 @@ impl Executor {
         envs: &[AssignmentWord],
         redirections: &[Redirect],
         in_pipeline: bool,
-    ) -> Result<ExecStatus, CommandError> {
+    ) -> Result<ExecStatus, Error> {
         // The redirections are still performed (`a=1 >file` creates the file),
         // and when they fail the variables are left untouched. The files are
         // closed when the controller is dropped.
@@ -1810,11 +2252,60 @@ impl Executor {
         // environment of the next commands. A readonly one stops the assignments
         // (the ones before stay).
         for var in envs {
-            let value = expansion::text(&var.value, self)?;
+            let value = expansion::assignment(&var.value, self)?;
+            self.trace(
+                &[(var.key.to_string(), value.clone())],
+                iter::empty::<&String>(),
+            );
             self.shell.env.assign(var.key, value)?;
         }
 
         Ok(self.cmdsub_status.unwrap_or(ExecStatus::SUCCESS))
+    }
+
+    /// `set -x`: write what a simple command is about to run to stderr: `PS4`
+    /// expanded (`+ ` when unset or when its expansion fails), the `VAR=x`
+    /// prefixes, then the words, separated by spaces. Words that the shell
+    /// would not read back as one are quoted, like bash does; dash writes them
+    /// as they are, which hides the empty argument and the spaces. The status
+    /// of the command substitutions of `PS4` is not the command's, and they
+    /// are not traced.
+    fn trace<'a>(
+        &mut self,
+        assignments: &[(String, String)],
+        words: impl Iterator<Item = &'a String>,
+    ) {
+        if !self.shell.has_option(ShellOption::Xtrace) {
+            return;
+        }
+
+        let ps4 = self.shell.env.get("PS4").unwrap_or("+ ").to_string();
+        let status = self.cmdsub_status;
+        // Off while `PS4` is expanded: a command substitution in it would trace
+        // itself, and expand `PS4` again, forever.
+        self.shell.options.remove(&ShellOption::Xtrace);
+        let prompt = expansion::prompt(&ps4, self).unwrap_or(ps4);
+        self.shell.options.insert(ShellOption::Xtrace);
+        self.cmdsub_status = status;
+
+        let assignments = assignments
+            .iter()
+            .map(|(name, value)| format!("{name}={}", xtrace_quote(value)));
+        let words = words.map(|word| xtrace_quote(word));
+        let line: Vec<String> = assignments.chain(words).collect();
+
+        // One write, so the line of a command in a pipeline is not torn.
+        eprintln!("{prompt}{}", line.join(" "));
+    }
+
+    /// `set -v`: write a line of input to stderr as the shell reads it.
+    fn echo_input(&self, text: &str) {
+        if self.shell.has_option(ShellOption::Verbose) {
+            eprint!("{text}");
+            if !text.ends_with('\n') {
+                eprintln!();
+            }
+        }
     }
 
     fn command(&mut self, command: &Command, state: PipelineState) -> CommandRun {
@@ -1830,6 +2321,9 @@ impl Executor {
                 command,
                 redirections,
             } => self.compound(command, redirections, state),
+            Command::Function(definition) => {
+                CommandRun::Done(self.define_function(definition, state.in_pipeline))
+            }
         }
     }
 
@@ -1910,7 +2404,41 @@ impl Executor {
         ExecStatus::Stopped(sig_stop)
     }
 
+    /// Run a pipeline and wait for it. With `set -e`, a pipeline that fails
+    /// exits the shell, unless it is in a context where the option is ignored
+    /// (`errexit_ignored`, and `!`): only the failure of the pipeline counts,
+    /// not the one of each of its commands. `set -n` skips it.
     fn wait_pipeline(&mut self, pipeline: &Pipeline) -> ExecStatus {
+        if self.shell.noexec() {
+            return ExecStatus::SUCCESS;
+        }
+
+        // The `!` pipeline ignores the option for its commands too.
+        self.errexit_ignored += usize::from(pipeline.negated);
+        let status = self.run_pipeline(pipeline);
+        self.errexit_ignored -= usize::from(pipeline.negated);
+
+        // After a foreground job returns (and after a command of the shell): a
+        // signal that arrived meanwhile runs its trap, `$?` kept. An `exit` or
+        // `return` in it replaces the status.
+        if nix::has_pending()
+            && let (_, Some(done)) = self.run_traps()
+        {
+            return done;
+        }
+
+        let failed = matches!(status, ExecStatus::Exited(1..) | ExecStatus::Signaled(_));
+        if failed
+            && !pipeline.negated
+            && self.errexit_ignored == 0
+            && self.shell.has_option(ShellOption::Errexit)
+        {
+            return ExecStatus::Exit(status.code());
+        }
+        status
+    }
+
+    fn run_pipeline(&mut self, pipeline: &Pipeline) -> ExecStatus {
         let job = match self.schedule_pipeline(pipeline, true) {
             Scheduled::Job(job) => job,
             Scheduled::Done(status) => {
@@ -1925,7 +2453,7 @@ impl Executor {
                 self.job_stopped(job, sig_stop, pipeline.to_string())
             }
             Err(e) => {
-                eprintln!("rush: wait: {e}");
+                Error::system("wait", &e).eprint();
                 ExecStatus::FAILURE
             }
         };
@@ -1947,8 +2475,16 @@ impl Executor {
         exec_status
     }
 
+    /// Run something in a context where `set -e` is ignored.
+    fn errexit_ignoring<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        self.errexit_ignored += 1;
+        let result = body(self);
+        self.errexit_ignored -= 1;
+        result
+    }
+
     fn or_list(&mut self, orl: &OrList) -> ExecStatus {
-        let left_status = self.op_list(&orl.left);
+        let left_status = self.errexit_ignoring(|executor| executor.op_list(&orl.left));
 
         // Short-circuit if the lhs execution did not fail (a `break`/`continue`
         // is not a failure), or was interrupted
@@ -1960,7 +2496,7 @@ impl Executor {
     }
 
     fn and_list(&mut self, andl: &AndList) -> ExecStatus {
-        let left_status = self.op_list(&andl.left);
+        let left_status = self.errexit_ignoring(|executor| executor.op_list(&andl.left));
 
         // Short-circuit if the lhs execution failed (an interruption is a failure),
         // or on a `break`/`continue`
@@ -2014,84 +2550,224 @@ impl Executor {
 
         for complete_command in &program.child.commands {
             status = self.list(complete_command);
+
+            // A `return` ends a dot script (or a function's body) here, and a
+            // stopped job the rest of the input (bash).
+            if status.jump() || status.interrupted() {
+                break;
+            }
         }
 
         status
     }
 
-    fn line_has_continuation(&self) -> bool {
-        let Some(line) = self.input_buffer.last() else {
-            return false;
-        };
-
-        let tokenizer = UnbufferedTokenizer::new(line);
-
-        let mut prev = TokenType::Eof;
-
-        loop {
-            let next = tokenizer
-                .next_token()
-                .map_or(TokenType::Eof, |token| token.t_type);
-
-            match next {
-                TokenType::Eof | TokenType::NewLine => break,
-                _ => {
-                    prev = next;
-                }
-            }
-        }
-
-        matches!(
-            prev,
-            TokenType::LineContinuation | TokenType::AndAnd | TokenType::OrOr | TokenType::Pipe
-        )
-    }
-
     /// Read one more line into the buffer; `false` at the end of the input.
     fn read_line(&mut self) -> io::Result<bool> {
+        self.wait_for_input()?;
+        if self.exit_code.is_some() {
+            return Ok(false);
+        }
+
         let Some(line) = self.input.read_line()? else {
             return Ok(false);
         };
 
+        self.echo_input(&line);
         self.input_buffer.push(line);
         Ok(true)
     }
 
-    /// Run the lines read from the input. A syntax error is reported and the
-    /// shell goes on with the next lines.
-    // TODO: a syntax error should exit a non-interactive shell (§2.8.1).
-    fn execute(&mut self) -> ExecStatus {
-        let input = join_continuations(&self.input_buffer);
+    /// Wait for the input while the signals that matter are handled:
+    /// - `set -b`: an interactive shell with job control that waits for a
+    ///   line reports the background jobs that change in the meantime at
+    ///   once, not before the next prompt;
+    /// - the signals trapped (§2.14 `trap`) run their commands at once, not
+    ///   when the line comes, and the prompt is shown again.
+    ///
+    /// Still single-threaded: a caught signal (`nix::SigHandler::Catch`; for
+    /// `set -b` the `SIGCHLD`, installed for the wait only, so nothing else sees
+    /// it) only records itself and writes a byte to a pipe, and `poll(2)` waits
+    /// for that or for the input; what has to be printed is from here, on a line
+    /// of its own. Only on the standard input, where the line is not buffered
+    /// ahead (for `set -b`, only on a terminal).
+    fn wait_for_input(&mut self) -> io::Result<()> {
+        let notify = self.shell.job_control()
+            && self.shell.is_interactive
+            && self.shell.has_option(ShellOption::Notify);
+        let traps = self.shell.has_signal_traps();
 
-        self.execute_lines(&input).unwrap_or_else(|SyntaxError| {
-            self.shell.last_status = ExecStatus::SYNTAX_ERROR.code();
-            ExecStatus::SYNTAX_ERROR
-        })
+        if !matches!(self.input, Input::Stdin) || !(notify || traps) {
+            return Ok(());
+        }
+
+        if self.notify_pipe.is_none() {
+            self.notify_pipe = Some(nix::pipe_nonblocking()?);
+        }
+        let Some((reader, writer)) = &self.notify_pipe else {
+            return Ok(());
+        };
+        let (reader, writer) = (reader.as_raw_fd(), writer.as_raw_fd());
+
+        nix::set_wake_fd(Some(writer));
+        // Unless it is trapped, and then already caught.
+        let catch_sigchld = notify && !self.shell.has_trap(Signal::SIGCHLD);
+        if catch_sigchld {
+            nix::signal(Signal::SIGCHLD, SigHandler::Catch)?;
+        }
+
+        let result = loop {
+            // After the handlers are in place, so a change between the last
+            // report and the `poll` is not missed.
+            if nix::has_pending() {
+                let (ran, done) = self.run_traps();
+
+                if let Some(done) = done {
+                    self.exit_code = Some(done.code());
+                    break Ok(());
+                }
+                if ran > 0 {
+                    self.reprint_prompt(true);
+                }
+            }
+            if notify {
+                self.notify_jobs_from_prompt();
+            }
+
+            match nix::poll_readable(&[libc::STDIN_FILENO, reader]) {
+                Ok(ready) if ready[0] => break Ok(()),
+                Ok(ready) => {
+                    if ready[1] {
+                        let mut buf = [0u8; 64];
+                        while unsafe { libc::read(reader, buf.as_mut_ptr().cast(), buf.len()) } > 0
+                        {
+                        }
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+
+        nix::set_wake_fd(None);
+        if catch_sigchld {
+            self.shell.apply_signal(Signal::SIGCHLD);
+        }
+        result
     }
 
-    /// Run a program given as a string, like `eval` does.
-    fn execute_str(&mut self, program: &str) -> Result<ExecStatus, SyntaxError> {
+    /// Report the jobs that changed while the prompt is waiting for input,
+    /// then show the prompt again.
+    fn notify_jobs_from_prompt(&mut self) {
+        if self.notify_jobs(true) > 0 {
+            self.reprint_prompt(false);
+        }
+    }
+
+    /// Show the prompt again, after something was written while it waited
+    /// for input; on a line of its own when `own_line`.
+    fn reprint_prompt(&self, own_line: bool) {
+        let prompt = if self.input_buffer.is_empty() {
+            "$ "
+        } else {
+            "> "
+        };
+        if own_line && self.shell.is_interactive {
+            println!();
+        }
+        // A non-interactive shell has no prompt.
+        if self.shell.is_interactive {
+            print!("{prompt}{RESET}");
+        }
+        let _ = io::stdout().flush();
+    }
+
+    /// Run the lines read so far. `None` when they are incomplete and more
+    /// input could finish them: the caller reads another line. A syntax error is
+    /// reported and gives the status 2; a non-interactive shell exits with it
+    /// (§2.8.1, like dash: the commands before it in a script have run), an
+    /// interactive one goes on with the next lines.
+    fn execute(&mut self, more_input: bool) -> Option<ExecStatus> {
+        let input = join_continuations(&self.input_buffer);
+
+        match self.execute_lines(&input, more_input) {
+            Ok(status) => status,
+            Err(error) => {
+                let status = self.handle(error, false);
+                self.shell.last_status = status.code();
+                Some(status)
+            }
+        }
+    }
+
+    /// [`execute_str`](Self::execute_str) for the callers that have no error of
+    /// their own to make of a syntax error (`-c`, a trap, a backquoted command):
+    /// it is reported and handled as the shell's.
+    fn run_str(&mut self, program: &str) -> ExecStatus {
+        self.execute_str(program)
+            .unwrap_or_else(|error| self.handle(error, false))
+    }
+
+    /// Run a program given as a string, like `eval` does. A syntax error is
+    /// returned, not reported: it is the caller's error to handle.
+    fn execute_str(&mut self, program: &str) -> Result<ExecStatus, Error> {
         let lines: Vec<String> = program.split_inclusive('\n').map(String::from).collect();
         let input = join_continuations(&lines);
 
-        self.execute_lines(&input)
+        Ok(self
+            .execute_lines(&input, false)?
+            .unwrap_or(ExecStatus::SUCCESS))
     }
 
-    /// Parse and run the input; a syntax error is reported here, and nothing runs.
-    fn execute_lines(&mut self, input: &[String]) -> Result<ExecStatus, SyntaxError> {
-        let tokenizer = BufTokenizer::from_buffer(input);
+    /// Parse and run the input; on a syntax error (returned, not reported)
+    /// nothing runs. With `more_input` an incomplete program (see `ParseError`) is not an
+    /// error but `Ok(None)`; without, it is "unexpected end of file". A trailing
+    /// `\` + newline is a continuation: it needs the next line, or is dropped at
+    /// the end.
+    ///
+    /// The input is whole lines, which a here-document needs: its body is the
+    /// lines after the command line, so a command that wants one is incomplete
+    /// until the delimiter line is there (at the end of the input, it ends the
+    /// body: dash and bash warn).
+    fn execute_lines(
+        &mut self,
+        input: &[String],
+        more_input: bool,
+    ) -> Result<Option<ExecStatus>, Error> {
+        let mut input = Cow::Borrowed(input);
+        if let Some(last) = input.last()
+            && let Some(cut) = continuation_start(last)
+        {
+            if more_input {
+                return Ok(None);
+            }
+            // The only copy of the lines: a program of many lines is parsed
+            // again with each new line the REPL reads.
+            input
+                .to_mut()
+                .last_mut()
+                .expect("there is a last line")
+                .truncate(cut);
+        }
+
+        // §2.3.1: the aliases known now are substituted in the whole input, so a
+        // command doesn't see the aliases defined by one read with it.
+        let text = alias::substitute(&self.shell.aliases, input.concat(), !more_input);
+        let tokenizer = BufTokenizer::from_text(&text);
+        if !more_input {
+            // A here-document still open at the end ends there (dash warns
+            // and goes on, as does this one, without the warning).
+            tokenizer.set_final();
+        }
 
         if tokenizer.next_is_eof() {
-            return Ok(ExecStatus::SUCCESS);
+            return Ok(Some(ExecStatus::SUCCESS));
         }
 
         // The whole input must be consumed, otherwise there is some garbage the
         // grammar could not match.
-        let program = SyntaxTree::program(&tokenizer).filter(|_| tokenizer.next_is_eof());
-
-        let Some(program) = program else {
-            eprintln!("rush: syntax error");
-            return Err(SyntaxError);
+        let program = match SyntaxTree::parse(&tokenizer) {
+            Ok(program) => program,
+            Err(ParseError::Incomplete) if more_input => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
 
         eprintln!("=== SYNTAX TREE ===");
@@ -2099,32 +2775,80 @@ impl Executor {
 
         eprintln!("=== COMMAND BEGIN ===");
 
-        Ok(self.program(&program))
+        Ok(Some(self.program(&program)))
     }
 
     fn update(&mut self) -> Result<TerminalState, io::Error> {
-        if !self.read_line()? {
+        // TODO: modify this logic, i want it more like a pure style, modifying the buffer from
+        // here seems hacky
+        let more = self.read_line()?;
+
+        // An `exit` in a trap that ran while the shell waited.
+        if self.exit_code.is_some() {
             return Ok(TerminalState {
                 terminate_session: true,
                 ..Default::default()
             });
         }
 
-        if self.line_has_continuation() {
+        // `set -o ignoreeof`: an interactive shell keeps reading at the end of
+        // the input (Ctrl-D), as bash does it up to 10 times in a row, so a
+        // closed terminal still ends it.
+        if !more
+            && self.shell.is_interactive
+            && self.shell.has_option(ShellOption::Ignoreeof)
+            && self.eof_count < 10
+        {
+            self.eof_count += 1;
+            eprintln!("Use \"exit\" to leave the shell.");
+            return Ok(TerminalState::default());
+        }
+        if more {
+            self.eof_count = 0;
+        }
+
+        if !more {
+            // The end of the input inside a command is an error.
+            if !self.input_buffer.is_empty() {
+                if let Some(ExecStatus::Exit(code)) = self.execute(false) {
+                    self.exit_code = Some(code);
+                }
+                self.input_buffer.clear();
+            }
+
             return Ok(TerminalState {
-                needs_more: true,
+                terminate_session: true,
                 ..Default::default()
             });
         }
 
         // An interactive shell reaps before printing the prompt.
         if !self.shell.is_interactive {
-            self.notify_jobs();
+            self.notify_jobs(false);
         }
 
-        let status = self.execute();
+        let Some(status) = self.execute(true) else {
+            return Ok(TerminalState {
+                needs_more: true,
+                ..Default::default()
+            });
+        };
 
+        // An interactive shell enters the complete command in the history
+        // list (`fc`), except the line of an `fc` that did it itself.
+        if self.shell.is_interactive && !std::mem::take(&mut self.shell.history.skip_next) {
+            self.shell.add_history(&self.input_buffer.concat());
+        }
         self.input_buffer.clear();
+
+        // An `exit`: the end of the session, with its status.
+        if let ExecStatus::Exit(code) = status {
+            self.exit_code = Some(code);
+            return Ok(TerminalState {
+                terminate_session: true,
+                ..Default::default()
+            });
+        }
 
         Ok(TerminalState {
             exit_code: status.code(),
@@ -2153,7 +2877,7 @@ impl Executor {
         if state.needs_more {
             print!("> ");
         } else {
-            self.notify_jobs();
+            self.notify_jobs(false);
 
             print!("$ ");
         }
@@ -2163,26 +2887,47 @@ impl Executor {
         io::stdout().flush()
     }
 
+    /// Collect, without blocking, what happened to the jobs: the children that
+    /// ended are reaped (they stay in the table with their status, for `wait`
+    /// and `jobs`). Without job control nobody reports the completed jobs, so
+    /// only `{CHILD_MAX}` of them are kept (POSIX §2.9.3.1).
+    fn reap_jobs(&mut self) {
+        self.jobs.update_status();
+
+        if !self.shell.job_control() {
+            self.jobs.forget_completed(nix::child_max());
+        }
+    }
+
     /// Collect what happened to the jobs. An interactive shell reports the
     /// changes in the `jobs` format and drops the completed jobs (`set -m`).
     /// A non-interactive one says nothing and keeps them until `jobs` reports
     /// them.
-    fn notify_jobs(&mut self) {
-        self.jobs.update_status();
+    ///
+    /// Gives how many lines it wrote. With `own_line` the first is preceded by
+    /// a newline: the cursor is after a prompt.
+    fn notify_jobs(&mut self, own_line: bool) -> usize {
+        self.reap_jobs();
 
-        if !self.shell.is_interactive {
-            return;
+        if !self.shell.job_control() {
+            return 0;
         }
 
         // Dropping the report drops the completed jobs it showed.
         let mut report = self.jobs.report();
         // Collected: printing a line needs the report mutably.
         let unreported: Vec<usize> = report.unreported().collect();
+        let mut written = 0;
         for number in unreported {
             if let Some(line) = report.line(number, false) {
+                if own_line && written == 0 {
+                    eprintln!();
+                }
                 eprintln!("{line}");
+                written += 1;
             }
         }
+        written
     }
 }
 
@@ -2199,6 +2944,18 @@ impl Host for Executor {
 
     fn assign(&mut self, name: &str, value: String) -> Result<(), ReadonlyError> {
         self.shell.env.assign(name, value)
+    }
+}
+
+/// A word of an `xtrace` line: as it is when the shell reads it back as one
+/// word, else single-quoted (`''` for the empty word).
+fn xtrace_quote(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "%+,-./:=@_^".contains(c);
+
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        crate::shell::quote(word)
     }
 }
 
@@ -2230,7 +2987,6 @@ mod tests {
             (ExecStatus::SUCCESS, false),
             (ExecStatus::Exited(2), true),
             (ExecStatus::Signaled(Signal::SIGTERM), true),
-            (ExecStatus::Stopped(Signal::SIGTSTP), true),
         ];
 
         for (status, failure) in statuses {
@@ -2241,25 +2997,11 @@ mod tests {
         let interrupted = ExecStatus::Signaled(Signal::SIGINT);
         assert!(interrupted.interrupted());
         assert_eq!(interrupted.not(), interrupted);
-    }
 
-    #[test]
-    fn spawn_failure_status() {
-        let not_found = io::Error::from(io::ErrorKind::NotFound);
-        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
-
-        assert_eq!(
-            spawn_failure("missing", &not_found),
-            ExecStatus::Exited(127)
-        );
-        assert_eq!(
-            spawn_failure("./missing", &not_found),
-            ExecStatus::Exited(127)
-        );
-        assert_eq!(
-            spawn_failure("./not-executable", &denied),
-            ExecStatus::Exited(126)
-        );
+        // A stopped job stops the lists too, and `!` keeps it.
+        let stopped = ExecStatus::Stopped(Signal::SIGTSTP);
+        assert!(stopped.failure() && stopped.interrupted());
+        assert_eq!(stopped.not(), stopped);
     }
 
     #[test]
@@ -2270,6 +3012,32 @@ mod tests {
         assert!(!jump.failure());
         assert!(!jump.interrupted());
         assert_eq!(jump.not(), jump);
+    }
+
+    #[test]
+    fn a_return_is_a_jump_with_its_status() {
+        let ret = ExecStatus::Return(3);
+
+        assert_eq!(ret.code(), 3);
+        assert!(ret.jump());
+        assert!(!ret.failure());
+        assert!(!ret.interrupted());
+        assert_eq!(ret.not(), ret);
+        assert_eq!(loop_step(ret), LoopStep::Stop(ret));
+        assert_eq!(Executor::leave_scope(ret), ExecStatus::Exited(3));
+        assert_eq!(job_exit(ret), JobExit::Exited(3));
+    }
+
+    #[test]
+    fn an_exit_is_a_jump_with_its_status() {
+        let exit = ExecStatus::Exit(3);
+
+        assert_eq!(exit.code(), 3);
+        assert!(exit.jump());
+        assert!(!exit.failure());
+        assert_eq!(exit.not(), exit);
+        assert_eq!(job_exit(exit), JobExit::Exited(3));
+        assert_eq!(Executor::leave_scope(exit), exit);
     }
 
     #[test]
@@ -2301,6 +3069,36 @@ mod tests {
         assert_eq!(
             loop_step(ExecStatus::FAILURE),
             LoopStep::Ran(ExecStatus::FAILURE)
+        );
+    }
+
+    #[test]
+    fn finds_the_here_documents_of_a_line() {
+        let found = |line: &str| here_documents(line);
+
+        assert_eq!(found("cat <<EOF\n"), [("EOF".to_string(), false)]);
+        assert_eq!(
+            found("a <<-'E 1' 3<< \"x\"y; b <<\\z\n"),
+            [
+                ("E 1".to_string(), true),
+                ("xy".to_string(), false),
+                ("z".to_string(), false)
+            ]
+        );
+        // Not here-documents: a here-string, text in quotes, a comment.
+        assert!(found("a <<<x").is_empty());
+        assert!(found("echo '<<A' \"<<B\" \\<<C # <<D\n").is_empty());
+    }
+
+    #[test]
+    fn continuations_are_not_joined_in_a_body() {
+        let lines: Vec<String> = ["a \\\n", "b <<E\n", "x\\\n", "y\n", "E\n", "c \\\n", "d\n"]
+            .map(String::from)
+            .to_vec();
+
+        assert_eq!(
+            join_continuations(&lines),
+            ["a b <<E\n", "x\\\n", "y\n", "E\n", "c d\n"]
         );
     }
 }

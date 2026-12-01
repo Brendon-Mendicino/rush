@@ -24,9 +24,11 @@ fn question_mark_is_the_last_status() {
 
 #[test]
 fn a_syntax_error_sets_the_status_to_2() {
-    let output = run_shell(")\necho $?\n");
+    // The status of the shell that exits on it (a script: §2.8.1), and `$?` of
+    // the interactive one that goes on (`tests/repl.rs`).
+    let output = run_shell(")\n");
 
-    assert_eq!(stdout(&output), "2\n");
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -140,7 +142,8 @@ fn a_bad_substitution_is_a_syntax_error() {
         let output = run_shell(&format!("{line}\necho $?\n"));
 
         assert!(stderr(&output).contains("rush: syntax error"), "{line}");
-        assert_eq!(stdout(&output), "2\n", "{line}: nothing ran");
+        assert_eq!(stdout(&output), "", "{line}: nothing ran");
+        assert_eq!(output.status.code(), Some(2), "{line}");
     }
 }
 
@@ -186,7 +189,7 @@ fn assigning_a_parameter_that_is_not_a_variable_is_an_error() {
 
     assert!(stderr(&output).contains("rush: $1: cannot assign in this way"));
     assert_eq!(stdout(&output), "");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -194,7 +197,7 @@ fn question_mark_exits_a_script_when_unset() {
     let output = run_shell("x=set; echo ${x?boom}\necho ${nope:?boom $x}\necho after\n");
     assert_eq!(stdout(&output), "set\n");
     assert!(stderr(&output).contains("rush: nope: boom set"));
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
 
     let output = run_shell("n=; echo \"[${n?}]\"; echo ${n:?}\n");
     assert_eq!(stdout(&output), "[]\n");
@@ -208,7 +211,7 @@ fn question_mark_exits_a_script_when_unset() {
 fn question_mark_in_a_subshell_exits_only_the_subshell() {
     let output = run_shell("x=$(echo ${u:?}); echo \"[$x]\" $?\n(echo ${u:?}) || echo failed\n");
 
-    assert_eq!(stdout(&output), "[] 1\nfailed\n");
+    assert_eq!(stdout(&output), "[] 2\nfailed\n");
 }
 
 #[test]
@@ -232,7 +235,7 @@ fn an_expansion_error_in_a_redirection_exits_a_script() {
 
     assert!(stderr(&output).contains("rush: x: boom"));
     assert_eq!(stdout(&output), "");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -274,10 +277,12 @@ fn remove_a_prefix_or_a_suffix() {
 /// gives is a pattern.
 #[test]
 fn quoting_in_patterns() {
-    let output = run_shell(
+    let output = common::run_shell_in(
         "s='*a*b'\n\
          echo ${s#*} ${s#\"*\"} ${s#'*a'} ${s#\\*} \"${s%\"*b\"}\"\n\
          p='*a'; echo ${s#$p} ${s#\"$p\"}\n",
+        // An empty directory: the results that have a `*` are not expanded.
+        &test_dir("quoting_in_patterns"),
     );
 
     assert_eq!(stdout(&output), "*a*b a*b *b a*b *a\n*b *b\n");
@@ -330,5 +335,55 @@ fn pwd_from_the_environment_is_kept_only_when_it_is_right() {
         command.env("PWD", &pwd);
         let output = run(command, "echo $PWD\n");
         assert_eq!(stdout(&output), format!("{}\n", real.display()), "{pwd}");
+    }
+}
+
+#[test]
+fn pattern_operators_apply_to_each_positional_parameter() {
+    let output = run_shell(
+        "set -- ab.c db.e\n\
+         printf '[%s]' \"${@%.*}\"; echo\n\
+         printf '[%s]' ${*#?}; echo\n\
+         printf '[%s]' \"${*#?}\"; echo\n\
+         printf '[%s]' \"${@##*.}\"; echo\n\
+         IFS=:; printf '[%s]' \"${*%?}\"; echo\n",
+    );
+
+    assert_eq!(
+        stdout(&output),
+        "[ab][db]\n[b.c][b.e]\n[b.c b.e]\n[c][e]\n[ab.:db.]\n"
+    );
+}
+
+#[test]
+fn the_pattern_of_a_quoted_expansion_is_a_pattern() {
+    let output = run_shell(
+        "s=abc.; p='*'; x=/h/z\n\
+         printf '[%s]' \"${s%%*.}\" \"${s#*}\" \"${s#a}\" \"${s#$p}\" \"${s#\"*\"}\" \"${s%\\.}\"; echo\n\
+         HOME=/h; printf '[%s]' \"${x#~}\" \"${u:-~}\"; echo\n",
+    );
+
+    assert_eq!(stdout(&output), "[][abc.][bc.][abc.][abc.][abc]\n[/z][~]\n");
+}
+
+#[test]
+fn an_escaped_brace_in_a_quoted_expansion_loses_its_backslash() {
+    let output =
+        run_shell("printf '[%s]' \"${u:-a\\}b\\$c\\\\d\\e}\" ${u:-a\\}b} \"a\\}b\"; echo\n");
+
+    assert_eq!(stdout(&output), "[a}b$c\\d\\e][a}b][a\\}b]\n");
+}
+
+#[test]
+fn an_expansion_error_exits_with_2() {
+    for script in [
+        "echo ${x?msg}\necho after\n",
+        "echo $((1/0))\necho after\n",
+        "readonly r=1; r=2\necho after\n",
+    ] {
+        let output = run_shell(script);
+
+        assert_eq!(stdout(&output), "", "{script:?}");
+        assert_eq!(output.status.code(), Some(2), "{script:?}");
     }
 }

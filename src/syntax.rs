@@ -1,11 +1,14 @@
-use std::{fmt, vec};
+use std::{cell::RefCell, fmt, vec};
 
-use crate::tokenizer::{Mode, Token, TokenType, Tokenizer};
+use crate::builtin::{self, Kind};
+use crate::tokenizer::{Mode, Token, TokenType, Tokenizer, UnbufferedTokenizer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenKind {
     Read,
     Replace,
+    /// `>|`: like `Replace`, also when `set -C` is on.
+    Clobber,
     Append,
     Rw,
 }
@@ -36,10 +39,33 @@ pub struct DupRedirect<'a> {
     pub target: Word<'a>,
 }
 
+/// `n<<word` / `n<<-word` (§2.7.4): the body is the lines after the one of the
+/// operator, up to the delimiter line. The body is kept as it was written (the
+/// tabs of `<<-` removed): an unquoted one is expanded when the command runs
+/// (`expansion::heredoc`).
+#[derive(Debug, Clone)]
+pub struct HereDoc<'a> {
+    pub fd: i32,
+    /// `<<-`: the leading tabs of the body's lines and of the delimiter line
+    /// were removed.
+    pub strip_tabs: bool,
+    /// The delimiter as written, for printing it back.
+    pub word: Word<'a>,
+    /// The delimiter after quote removal: the line that ends the body.
+    pub delimiter: String,
+    /// Any part of the delimiter is quoted (`'EOF'`, `\EOF`, `"EOF"`): the body
+    /// is not expanded.
+    pub quoted: bool,
+    /// The lines of the body, each with its newline (the last one may lack it
+    /// when the input ended before the delimiter).
+    pub body: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum Redirect<'a> {
     FileRedirect(FileRedirect<'a>),
     Dup(DupRedirect<'a>),
+    Here(HereDoc<'a>),
 }
 
 /// One piece of a word (§2.2, §2.6). The pieces are glued, without blanks:
@@ -59,6 +85,8 @@ pub enum WordPart<'a> {
     /// never run.
     Param(ParamExpansion<'a>),
     CmdSub(CmdSub<'a>),
+    /// `$((expression))` (§2.6.4).
+    Arith(Arithmetic<'a>),
     /// `` `...` ``, the token with its backquotes.
     Backquoted(Token<'a>),
 }
@@ -156,11 +184,14 @@ pub enum Command<'a> {
         command: CompoundCommand<'a>,
         redirections: Vec<Redirect<'a>>,
     },
+    /// `fname ( ) compound_command [redirect_list]` (§2.9.5).
+    Function(FunctionDefinition<'a>),
 }
 
-/// The compound commands parsed so far (§2.9.4).
+/// The compound commands (§2.9.4).
 #[derive(Debug, Clone)]
 pub enum CompoundCommand<'a> {
+    BraceGroup(BraceGroup<'a>),
     Subshell(Subshell<'a>),
     For(ForClause<'a>),
     Case(CaseClause<'a>),
@@ -210,6 +241,22 @@ pub struct SequentialList<'a> {
 pub struct AsyncList<'a> {
     pub left: Option<Box<List<'a>>>,
     pub right: Box<OpList<'a>>,
+}
+
+/// `{ list; }` (§2.9.4.1): the list runs in the current shell environment.
+#[derive(Debug, Clone)]
+pub struct BraceGroup<'a> {
+    pub list: Box<List<'a>>,
+}
+
+/// `name() compound_command [redirections]` (§2.9.5). The redirections belong
+/// to the function: they are performed on each call.
+#[derive(Debug, Clone)]
+pub struct FunctionDefinition<'a> {
+    /// A valid name, not a reserved word, not a special built-in.
+    pub name: &'a str,
+    pub body: CompoundCommand<'a>,
+    pub redirections: Vec<Redirect<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -324,12 +371,38 @@ pub struct CmdSub<'a> {
     pub seq_list: Box<List<'a>>,
 }
 
+/// An arithmetic expansion `$((expression))` (§2.6.4).
+#[derive(Debug, Clone)]
+pub struct Arithmetic<'a> {
+    /// The `Arith` token, `$((` and `))` included.
+    pub token: Token<'a>,
+    /// The expression between them, as the parts of a here-document body: the
+    /// parameter expansions, command substitutions and nested arithmetic that
+    /// are expanded before the text is evaluated (the quotes aren't special:
+    /// `"` is text, so it is an error in the expression, like in dash).
+    pub parts: Vec<WordPart<'a>>,
+}
+
 // ---------------------------
 // SyntaxTree
 // ---------------------------
 
 #[derive(Debug, Clone)]
 pub struct SyntaxTree {}
+
+/// Why a program could not be parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseError {
+    /// The input ended where more is needed (an open quote, `(`, `$(`, `${` or
+    /// backquote, a compound command without its closing reserved word, a
+    /// trailing `&&`/`||`/`|`, `case` without `esac`): with more input it could
+    /// be right. The REPL reads another line; at the real end it is an error.
+    Incomplete,
+    /// A `${...}` that is not a parameter expansion (`${}`, `${a b}`, `${#a:-b}`).
+    BadSubstitution,
+    /// Anything else the grammar can't match.
+    Unexpected,
+}
 
 /// The reserved words (§2.4), named like the grammar's terminals (§2.10.2).
 /// Recognized only unquoted, as a whole word, where a command starts or where
@@ -355,6 +428,39 @@ pub enum ReservedWord {
     Then,
     Until,
     While,
+}
+
+/// The delimiter of a here-document: the word after quote removal, and whether
+/// any part of it was quoted (then the body is not expanded). Like dash, a
+/// `$x` or a command substitution in it is not expanded: it is the text.
+fn here_delimiter(word: &Word) -> (String, bool) {
+    let mut delimiter = String::new();
+    let mut quoted = false;
+
+    for part in &word.parts {
+        match part {
+            WordPart::Literal(token) => {
+                quoted |= token.value.contains('\\');
+                delimiter.push_str(&token.text());
+            }
+            WordPart::SingleQuoted(texts) => {
+                quoted = true;
+                texts.iter().for_each(|text| delimiter.push_str(text.value));
+            }
+            WordPart::DoubleQuoted(parts) => {
+                quoted = true;
+                for part in parts {
+                    match part {
+                        WordPart::Literal(token) => delimiter.push_str(&token.text()),
+                        part => delimiter.push_str(&part.to_string()),
+                    }
+                }
+            }
+            part => delimiter.push_str(&part.to_string()),
+        }
+    }
+
+    (delimiter, quoted)
 }
 
 /// A shell variable name: a letter or `_`, then letters, digits and `_`. Letters
@@ -492,6 +598,11 @@ impl<'a> ParamOp<'a> {
     }
 }
 
+/// `text` is a reserved word (§2.4), for `type` and `command -v`.
+pub fn is_reserved_word(text: &str) -> bool {
+    ReservedWord::parse(text).is_some()
+}
+
 /// The reserved word `word` is, if any: one unquoted literal with exactly its
 /// text. `'if'`, `\if` and `if'x'` are ordinary words.
 fn reserved(word: &Word<'_>) -> Option<ReservedWord> {
@@ -553,6 +664,7 @@ impl fmt::Display for WordPart<'_> {
                 f.write_str("\"")
             }
             WordPart::CmdSub(cmd) => write!(f, "{cmd}"),
+            WordPart::Arith(arith) => f.write_str(arith.token.value),
         }
     }
 }
@@ -597,14 +709,47 @@ impl fmt::Display for CmdSub<'_> {
     }
 }
 
-/// The fd is left out when it is the operator's default.
+thread_local! {
+    /// The here-documents printed while `collect_here_bodies` is on, in order.
+    static HERE_BODIES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Run `print` and give what it printed, and the bodies of the here-documents in
+/// it, each with its delimiter line, in the order of their operators. A
+/// `Display` is one line, where a body can't go: the text is meant to be
+/// followed by a newline and these (see `FunctionDefinition::body_text`).
+fn collect_here_bodies(print: impl FnOnce() -> String) -> (String, String) {
+    HERE_BODIES.with(|bodies| *bodies.borrow_mut() = Some(Vec::new()));
+    let text = print();
+    let bodies = HERE_BODIES.with(|bodies| bodies.borrow_mut().take().unwrap_or_default());
+    (text, bodies.concat())
+}
+
+/// The fd is left out when it is the operator's default. A here-document is
+/// printed as its operator and delimiter only, like a job's text shows it.
 impl fmt::Display for Redirect<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (fd, default, op, target) = match self {
+            Redirect::Here(here) => {
+                HERE_BODIES.with(|bodies| {
+                    if let Some(bodies) = bodies.borrow_mut().as_mut() {
+                        let mut text = here.body.clone();
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(&here.delimiter);
+                        text.push('\n');
+                        bodies.push(text);
+                    }
+                });
+                let op = if here.strip_tabs { "<<-" } else { "<<" };
+                (here.fd, 0, op, here.word.to_string())
+            }
             Redirect::FileRedirect(file) => {
                 let (op, default) = match file.file_kind {
                     OpenKind::Read => ("<", 0),
                     OpenKind::Replace => (">", 1),
+                    OpenKind::Clobber => (">|", 1),
                     OpenKind::Append => (">>", 1),
                     OpenKind::Rw => ("<>", 0),
                 };
@@ -644,6 +789,50 @@ impl fmt::Display for UnsubCommand<'_> {
             write!(f, " {redirect}")?;
         }
         Ok(())
+    }
+}
+
+/// `{ list; }`, always with the `;` (or the `&`) before the `}`.
+impl fmt::Display for BraceGroup<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("{ ")?;
+        write_terminated(f, &self.list)?;
+        f.write_str("}")
+    }
+}
+
+impl FunctionDefinition<'_> {
+    /// The body and its redirections, one line. A here-document in them is
+    /// only its operator, its body goes to the active `collect_here_bodies`.
+    fn to_string_unterminated(&self) -> String {
+        let mut text = self.body.to_string();
+        for redirect in &self.redirections {
+            text.push_str(&format!(" {redirect}"));
+        }
+        text
+    }
+
+    /// The body and its redirections printed back: the text the shell keeps
+    /// for the function and parses again on each call (it parses as one
+    /// command, a compound command with its redirections).
+    ///
+    /// The here-documents of the body come after the text, on the lines after
+    /// its only line, in the order of their operators (§2.7.4): the text ends
+    /// with a newline then, and the body of each, then its delimiter.
+    pub fn body_text(&self) -> String {
+        let (mut text, bodies) = collect_here_bodies(|| self.to_string_unterminated());
+        if !bodies.is_empty() {
+            text.push('\n');
+            text.push_str(&bodies);
+        }
+        text
+    }
+}
+
+impl fmt::Display for FunctionDefinition<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Only the line, as for any command: the bodies are not part of it.
+        write!(f, "{}() {}", self.name, self.to_string_unterminated())
     }
 }
 
@@ -762,6 +951,7 @@ impl fmt::Display for UntilClause<'_> {
 impl fmt::Display for CompoundCommand<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CompoundCommand::BraceGroup(group) => write!(f, "{group}"),
             CompoundCommand::Subshell(subshell) => write!(f, "{subshell}"),
             CompoundCommand::For(clause) => write!(f, "{clause}"),
             CompoundCommand::Case(clause) => write!(f, "{clause}"),
@@ -787,6 +977,7 @@ impl fmt::Display for Command<'_> {
                 }
                 Ok(())
             }
+            Command::Function(definition) => write!(f, "{definition}"),
         }
     }
 }
@@ -839,6 +1030,17 @@ impl fmt::Display for List<'_> {
 // SimpleCommand
 // ------------------------------------
 
+/// The message the shell prints, after `rush: `.
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incomplete => f.write_str("syntax error: unexpected end of file"),
+            Self::BadSubstitution => f.write_str("syntax error: bad substitution"),
+            Self::Unexpected => f.write_str("syntax error"),
+        }
+    }
+}
+
 impl<'a> From<SequentialList<'a>> for AsyncList<'a> {
     fn from(value: SequentialList<'a>) -> Self {
         Self {
@@ -849,6 +1051,29 @@ impl<'a> From<SequentialList<'a>> for AsyncList<'a> {
 }
 
 impl SyntaxTree {
+    /// Parse the whole input as a `program`, telling the three ways it can fail
+    /// apart. Like dash (`parser.c`, which reads on while a command is open and
+    /// complains of "end of file unexpected" at the real end) and bash (yacc
+    /// "unexpected end of file"), the input is incomplete when the parser, with
+    /// the input as it is, went looking for a token past its last one: any
+    /// attempt counts, also a backtracked one, since each rule that fails at the
+    /// end would have went on with more input. A `${...}` malformed before the
+    /// end is a bad substitution, which wins (dash reports it at once, without
+    /// reading more).
+    pub fn parse<'a, T>(tok: &T) -> Result<ThisProgram<'a>, ParseError>
+    where
+        T: Tokenizer<'a>,
+    {
+        let program = Self::program(tok).filter(|_| tok.next_is_eof());
+
+        match program {
+            Some(program) => Ok(program),
+            None if tok.bad_substitution() => Err(ParseError::BadSubstitution),
+            None if tok.reached_end() => Err(ParseError::Incomplete),
+            None => Err(ParseError::Unexpected),
+        }
+    }
+
     /// BNF:
     ///
     /// ```
@@ -866,6 +1091,8 @@ impl SyntaxTree {
         let compound_list = Self::compound_list(&sub_tok)?;
 
         let close_round = sub_tok.next_if_type(TokenType::CloseRound)?;
+        // A `#` right after it is part of the word (`$(a)#b`).
+        sub_tok.word_continues();
 
         tok.merge(sub_tok);
 
@@ -874,6 +1101,24 @@ impl SyntaxTree {
             close_round,
             seq_list: Box::new(compound_list),
         })
+    }
+
+    /// The arithmetic expansion of the `Arith` token, in the `mode` of its
+    /// context. Not in the grammar: it is part of a word (§2.6.4). `None` when
+    /// the expression holds a `${...}` or `$(...)` that is not well formed.
+    pub fn arithmetic<'a, T>(tok: &T, mode: Mode) -> Option<Arithmetic<'a>>
+    where
+        T: Tokenizer<'a>,
+    {
+        let sub_tok = tok.clone();
+        let token = sub_tok.next_if_type_in(mode, TokenType::Arith)?;
+
+        let body = &token.value[3..token.value.len() - 2];
+        let parts = Self::here_body(&UnbufferedTokenizer::new(body))?;
+
+        tok.merge(sub_tok);
+
+        Some(Arithmetic { token, parts })
     }
 
     /// BNF:
@@ -1152,8 +1397,11 @@ impl SyntaxTree {
     where
         T: Tokenizer<'a>,
     {
-        // TODO: `function_definition`, once `Self::function_definition` is
-        // implemented.
+        // Before the simple command: `f` of `f() { ...; }` is a command name.
+        if let Some(definition) = Self::function_definition(tok) {
+            return Some(Command::Function(definition));
+        }
+
         if let Some(simple_command) = Self::simple_command(tok) {
             return Some(simple_command);
         }
@@ -1186,7 +1434,10 @@ impl SyntaxTree {
     where
         T: Tokenizer<'a>,
     {
-        // TODO: try `Self::brace_group` once it is implemented.
+        if let Some(group) = Self::brace_group(tok) {
+            return Some(CompoundCommand::BraceGroup(group));
+        }
+
         if let Some(subshell) = Self::subshell(tok) {
             return Some(CompoundCommand::Subshell(subshell));
         }
@@ -1700,12 +1951,25 @@ impl SyntaxTree {
     /// function_definition ::= fname '(' ')' linebreak function_body
     ///                       ;
     /// ```
-    pub fn function_definition<'a, T>(_tok: &T) -> Option<()>
+    pub fn function_definition<'a, T>(tok: &T) -> Option<FunctionDefinition<'a>>
     where
         T: Tokenizer<'a>,
     {
-        // TODO: the AST node, `()` until it exists.
-        unimplemented!("function_definition: not implemented")
+        let sub_tok = tok.clone();
+
+        let name = Self::fname(&sub_tok)?;
+        sub_tok.next_if_type(TokenType::OpenRound)?;
+        sub_tok.next_if_type(TokenType::CloseRound)?;
+        Self::linebreak(&sub_tok);
+        let (body, redirections) = Self::function_body(&sub_tok)?;
+
+        tok.merge(sub_tok);
+
+        Some(FunctionDefinition {
+            name,
+            body,
+            redirections,
+        })
     }
 
     /// BNF:
@@ -1715,12 +1979,14 @@ impl SyntaxTree {
     ///                 | compound_command redirect_list    Apply rule 9
     ///                 ;
     /// ```
-    pub fn function_body<'a, T>(_tok: &T) -> Option<()>
+    pub fn function_body<'a, T>(tok: &T) -> Option<(CompoundCommand<'a>, Vec<Redirect<'a>>)>
     where
         T: Tokenizer<'a>,
     {
-        // TODO: the AST node, `()` until it exists.
-        unimplemented!("function_body: not implemented")
+        let body = Self::compound_command(tok)?;
+        let redirections = Self::redirect_list(tok).unwrap_or_default();
+
+        Some((body, redirections))
     }
 
     /// BNF:
@@ -1729,11 +1995,25 @@ impl SyntaxTree {
     /// fname ::= NAME                                  Apply rule 8
     ///         ;
     /// ```
-    pub fn fname<'a, T>(_tok: &T) -> Option<Token<'a>>
+    ///
+    /// Rule 8: a valid name, unquoted, that is not a reserved word. Like dash
+    /// (`Bad function name`, a syntax error) the name of a special built-in is
+    /// refused too: bash accepts it, but the built-in would be called anyway
+    /// (§2.9.1 looks it up before the functions).
+    pub fn fname<'a, T>(tok: &T) -> Option<&'a str>
     where
         T: Tokenizer<'a>,
     {
-        unimplemented!("fname: not implemented")
+        let sub_tok = tok.clone();
+
+        let word = Self::word(&sub_tok)?;
+        let name = unquoted_literal(&word)
+            .filter(|name| is_valid_name(name) && ReservedWord::parse(name).is_none())
+            .filter(|name| !builtin::find(name).is_some_and(|def| def.kind == Kind::Special))?;
+
+        tok.merge(sub_tok);
+
+        Some(name)
     }
 
     /// BNF:
@@ -1742,12 +2022,21 @@ impl SyntaxTree {
     /// brace_group ::= Lbrace compound_list Rbrace
     ///               ;
     /// ```
-    pub fn brace_group<'a, T>(_tok: &T) -> Option<()>
+    pub fn brace_group<'a, T>(tok: &T) -> Option<BraceGroup<'a>>
     where
         T: Tokenizer<'a>,
     {
-        // TODO: the AST node, `()` until it exists.
-        unimplemented!("brace_group: not implemented")
+        let sub_tok = tok.clone();
+
+        Self::reserved_word(&sub_tok, ReservedWord::Lbrace)?;
+        let list = Self::compound_list(&sub_tok)?;
+        Self::reserved_word(&sub_tok, ReservedWord::Rbrace)?;
+
+        tok.merge(sub_tok);
+
+        Some(BraceGroup {
+            list: Box::new(list),
+        })
     }
 
     /// BNF:
@@ -1867,6 +2156,11 @@ impl SyntaxTree {
         // WORD, so `then` ends the condition of an `if`. After a prefix it is
         // (rule 7b, `cmd_word`): `X=1 if` runs a command named `if`.
         let word = Self::word(&sub_tok).filter(|word| reserved(word).is_none())?;
+        // §2.3.1: a command name that is an alias is replaced (`alias::substitute`
+        // rewrites the text and parses again).
+        if let Some(name) = unquoted_literal(&word) {
+            sub_tok.alias_word(name, true);
+        }
 
         tok.merge(sub_tok);
 
@@ -1884,7 +2178,12 @@ impl SyntaxTree {
         T: Tokenizer<'a>,
     {
         // TODO: apply rule 7b
-        Self::word(tok)
+        let word = Self::word(tok)?;
+        // Like dash and bash, an alias after the assignments is substituted.
+        if let Some(name) = unquoted_literal(&word) {
+            tok.alias_word(name, true);
+        }
+        Some(word)
     }
 
     /// ```
@@ -1934,6 +2233,10 @@ impl SyntaxTree {
 
         loop {
             if let Some(word) = Self::word(tok) {
+                // Only after an alias whose value ends in a blank.
+                if let Some(name) = unquoted_literal(&word) {
+                    tok.alias_word(name, false);
+                }
                 suffixes.push(CmdSuf::Word(word));
                 continue;
             }
@@ -1994,13 +2297,14 @@ impl SyntaxTree {
                 .expect("Parsed number shoud be a... number")
         });
 
-        let mut redirect = Self::io_file(&sub_tok)?;
+        let mut redirect = Self::io_file(&sub_tok).or_else(|| Self::io_here(&sub_tok))?;
 
         // Replace fd if io_number is present
         if let Some(new_redirect_fd) = new_redirect_fd {
             match &mut redirect {
                 Redirect::FileRedirect(file) => file.redirect_fd = new_redirect_fd,
                 Redirect::Dup(dup) => dup.fd = new_redirect_fd,
+                Redirect::Here(here) => here.fd = new_redirect_fd,
             }
         }
 
@@ -2028,6 +2332,21 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let redirect_token = sub_tok.next_token()?;
+        // Not before the filename is read: any other token (a quote, say) would
+        // make this attempt read a word after it, maybe to the end of the input,
+        // and a plain syntax error would look incomplete.
+        if !matches!(
+            redirect_token.t_type,
+            TokenType::Less
+                | TokenType::Great
+                | TokenType::Clobber
+                | TokenType::Dgreat
+                | TokenType::Lessgreat
+                | TokenType::Lessand
+                | TokenType::Greatand
+        ) {
+            return None;
+        }
 
         // TODO: error handling
         let filename = Self::filename(&sub_tok)?;
@@ -2039,12 +2358,15 @@ impl SyntaxTree {
                 file_kind: OpenKind::Read,
                 filename,
             }),
-            // TODO: `>|` overrides noclobber (`set -C`), which doesn't exist
-            // yet: for now it is `>`.
-            TokenType::Great | TokenType::Clobber => Redirect::FileRedirect(FileRedirect {
+            TokenType::Great => Redirect::FileRedirect(FileRedirect {
                 // TODO: change to handle fds
                 redirect_fd: 1,
                 file_kind: OpenKind::Replace,
+                filename,
+            }),
+            TokenType::Clobber => Redirect::FileRedirect(FileRedirect {
+                redirect_fd: 1,
+                file_kind: OpenKind::Clobber,
                 filename,
             }),
             TokenType::Dgreat => Redirect::FileRedirect(FileRedirect {
@@ -2090,6 +2412,12 @@ impl SyntaxTree {
         Self::word(tok)
     }
 
+    /// A here-document (§2.7.4). The body is read at once, from the lines after
+    /// the current one (`Tokenizer::here_body`), which the tokenizer then
+    /// skips: the rest of the line goes on being the command (`cat <<EOF |
+    /// tr a b`). It is `None`, and the input incomplete, until the delimiter
+    /// line is there.
+    ///
     /// BNF:
     ///
     /// ```
@@ -2097,11 +2425,31 @@ impl SyntaxTree {
     ///           | DLESSDASH here_end
     ///           ;
     /// ```
-    pub fn io_here<'a, T>(_tok: &T) -> Option<Redirect<'a>>
+    pub fn io_here<'a, T>(tok: &T) -> Option<Redirect<'a>>
     where
         T: Tokenizer<'a>,
     {
-        unimplemented!("io_here: not implemented")
+        let sub_tok = tok.clone();
+
+        let strip_tabs = match sub_tok.next_token()?.t_type {
+            TokenType::Dless => false,
+            TokenType::Dlessdash => true,
+            _ => return None,
+        };
+        let word = Self::here_end(&sub_tok)?;
+        let (delimiter, quoted) = here_delimiter(&word);
+        let body = sub_tok.here_body(&delimiter, strip_tabs)?;
+
+        tok.merge(sub_tok);
+
+        Some(Redirect::Here(HereDoc {
+            fd: 0,
+            strip_tabs,
+            word,
+            delimiter,
+            quoted,
+            body,
+        }))
     }
 
     /// BNF:
@@ -2110,11 +2458,45 @@ impl SyntaxTree {
     /// here_end ::= WORD                               Apply rule 3
     ///            ;
     /// ```
-    pub fn here_end<'a, T>(_tok: &T) -> Option<Word<'a>>
+    pub fn here_end<'a, T>(tok: &T) -> Option<Word<'a>>
     where
         T: Tokenizer<'a>,
     {
-        unimplemented!("here_end: not implemented")
+        Self::word(tok)
+    }
+
+    /// The parts of the body of a here-document without a quoted delimiter
+    /// (§2.7.4), read in `Mode::Heredoc` up to the end of the tokenizer's
+    /// input: text (`\` escapes only `$`, a backquote, `\` and a newline),
+    /// parameter expansions and command substitutions. `None` for a `${...}`
+    /// or `$(...)` that is not well formed.
+    pub fn here_body<'a, T>(tok: &T) -> Option<Vec<WordPart<'a>>>
+    where
+        T: Tokenizer<'a>,
+    {
+        let sub_tok = tok.clone();
+        let mut parts = Vec::new();
+
+        loop {
+            let token = sub_tok.peek_in(Mode::Heredoc)?;
+            let part = match token.t_type {
+                TokenType::Eof => {
+                    tok.merge(sub_tok);
+                    return Some(parts);
+                }
+                TokenType::HereText => WordPart::Literal(sub_tok.next_token_in(Mode::Heredoc)?),
+                TokenType::Param | TokenType::ParamOpen => {
+                    WordPart::Param(Self::param_expansion(&sub_tok, Mode::Heredoc)?)
+                }
+                TokenType::Backquoted => {
+                    WordPart::Backquoted(sub_tok.next_token_in(Mode::Heredoc)?)
+                }
+                TokenType::Andopen => WordPart::CmdSub(Self::cmdsub(&sub_tok)?),
+                TokenType::Arith => WordPart::Arith(Self::arithmetic(&sub_tok, Mode::Heredoc)?),
+                _ => return None,
+            };
+            parts.push(part);
+        }
     }
 
     /// BNF:
@@ -2262,6 +2644,7 @@ impl SyntaxTree {
             }
             TokenType::Backquoted => WordPart::Backquoted(sub_tok.next_token()?),
             TokenType::Andopen => WordPart::CmdSub(Self::cmdsub(&sub_tok)?),
+            TokenType::Arith => WordPart::Arith(Self::arithmetic(&sub_tok, Mode::Normal)?),
             TokenType::SQuote => {
                 sub_tok.next_token()?;
                 WordPart::SingleQuoted(Self::single_quoted(&sub_tok)?)
@@ -2328,19 +2711,44 @@ impl SyntaxTree {
         let length = sub_tok
             .next_if_type_in(Mode::ParamName, TokenType::ParamHash)
             .is_some();
-        let name = sub_tok.next_if_type_in(Mode::ParamName, TokenType::ParamName)?;
-        let param = Parameter::from_name(name.value)?;
+        // From here on, a failure that is not the end of the input is a bad
+        // substitution (the end of the input is incomplete, see `parse`).
+        let bad = || {
+            // A newline that ends the buffer is the end of the input too.
+            let rest = sub_tok.clone();
+            if rest.next_if_type(TokenType::NewLine).is_some() && rest.next_is_eof() {
+                return None;
+            }
+            sub_tok.note_bad_substitution();
+            None
+        };
+        let Some(name) = sub_tok.next_if_type_in(Mode::ParamName, TokenType::ParamName) else {
+            return match sub_tok.peek_in(Mode::ParamName) {
+                Some(t) if t.t_type == TokenType::Eof => None,
+                _ => bad(),
+            };
+        };
+        let Some(param) = Parameter::from_name(name.value) else {
+            return bad();
+        };
 
-        let next = sub_tok.next_token_in(Mode::ParamOp)?;
+        let next = match sub_tok.next_token_in(Mode::ParamOp) {
+            Some(next) => next,
+            None => return bad(),
+        };
         let op = match next.t_type {
             TokenType::CloseBrace if length => Some(ParamOp::Length),
             TokenType::CloseBrace => None,
             TokenType::ParamOp if !length => {
-                let quoted = matches!(mode, Mode::DoubleQuoted | Mode::ParamWordDq);
+                let quoted = matches!(mode, Mode::DoubleQuoted | Mode::ParamWordDq | Mode::Heredoc);
                 let word = Self::param_word(&sub_tok, quoted)?;
-                Some(ParamOp::new(next.value, word)?)
+                match ParamOp::new(next.value, word) {
+                    Some(op) => Some(op),
+                    None => return bad(),
+                }
             }
-            _ => return None,
+            TokenType::Eof => return None,
+            _ => return bad(),
         };
 
         tok.merge(sub_tok);
@@ -2374,13 +2782,14 @@ impl SyntaxTree {
                     tok.merge(sub_tok);
                     return Some(Word { parts });
                 }
-                TokenType::Literal | TokenType::DqText => {
+                TokenType::Literal | TokenType::ParamDqText => {
                     WordPart::Literal(sub_tok.next_token_in(mode)?)
                 }
                 TokenType::Param | TokenType::ParamOpen => {
                     WordPart::Param(Self::param_expansion(&sub_tok, mode)?)
                 }
                 TokenType::Andopen => WordPart::CmdSub(Self::cmdsub(&sub_tok)?),
+                TokenType::Arith => WordPart::Arith(Self::arithmetic(&sub_tok, mode)?),
                 TokenType::Backquoted => WordPart::Backquoted(sub_tok.next_token_in(mode)?),
                 TokenType::SQuote => {
                     sub_tok.next_token_in(mode)?;
@@ -2424,6 +2833,9 @@ impl SyntaxTree {
                 // `$(` is the same token in both modes, the content is parsed
                 // outside quotes.
                 TokenType::Andopen => WordPart::CmdSub(Self::cmdsub(&sub_tok)?),
+                TokenType::Arith => {
+                    WordPart::Arith(Self::arithmetic(&sub_tok, Mode::DoubleQuoted)?)
+                }
                 _ => return None,
             };
             parts.push(part);
@@ -2713,7 +3125,8 @@ mod tests {
             "b'\"c\n".to_string(),
             "d\"\n".to_string(),
         ];
-        let tok = crate::tokenizer::BufTokenizer::from_buffer(&lines);
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
         let program = SyntaxTree::program(&tok).unwrap();
         assert!(tok.next_is_eof());
 
@@ -2755,7 +3168,8 @@ mod tests {
     #[test]
     fn a_final_semicolon_is_not_async() {
         let lines = vec!["a;\n".to_string(), "b &\n".to_string()];
-        let tok = crate::tokenizer::BufTokenizer::from_buffer(&lines);
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
         let program = SyntaxTree::program(&tok).unwrap();
 
         assert!(matches!(
@@ -2767,7 +3181,8 @@ mod tests {
     /// Parse a whole program and print it back.
     fn reprint(input: &str) -> String {
         let lines = vec![format!("{input}\n")];
-        let tok = crate::tokenizer::BufTokenizer::from_buffer(&lines);
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
         let program = SyntaxTree::program(&tok).expect(input);
         assert!(tok.next_is_eof(), "{input}: not fully parsed");
 
@@ -2821,7 +3236,8 @@ mod tests {
             "else d\n".to_string(),
             "fi\n".to_string(),
         ];
-        let tok = crate::tokenizer::BufTokenizer::from_buffer(&lines);
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
         let program = SyntaxTree::program(&tok).unwrap();
         assert!(tok.next_is_eof());
         assert_eq!(
@@ -2878,7 +3294,8 @@ mod tests {
             (&["for x\n", "do c\n", "done\n"][..], "for x; do c; done"),
         ] {
             let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
-            let tok = crate::tokenizer::BufTokenizer::from_buffer(&lines);
+            let text = lines.concat();
+            let tok = crate::tokenizer::BufTokenizer::from_text(&text);
             let program = SyntaxTree::program(&tok).unwrap();
             assert!(tok.next_is_eof(), "{printed}");
             assert_eq!(program.child.commands[0].to_string(), printed);
@@ -2980,7 +3397,8 @@ mod tests {
         .iter()
         .map(ToString::to_string)
         .collect();
-        let tok = crate::tokenizer::BufTokenizer::from_buffer(&lines);
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
         let program = SyntaxTree::program(&tok).unwrap();
         assert!(tok.next_is_eof());
         assert_eq!(
@@ -3053,7 +3471,8 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect();
-        let tok = crate::tokenizer::BufTokenizer::from_buffer(&lines);
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
         let program = SyntaxTree::program(&tok).unwrap();
         assert!(tok.next_is_eof());
         assert_eq!(program.child.commands[0].to_string(), "while a; do b; done");
@@ -3103,7 +3522,8 @@ mod tests {
     /// The whole input is one program.
     fn parses(input: &str) -> bool {
         let lines = vec![format!("{input}\n")];
-        let tok = crate::tokenizer::BufTokenizer::from_buffer(&lines);
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
         SyntaxTree::program(&tok).is_some() && tok.next_is_eof()
     }
 
@@ -3151,5 +3571,174 @@ mod tests {
         assert_eq!(reprint("a   |b"), "a | b");
         assert_eq!(reprint("a\tb # comment"), "a b");
         assert_eq!(reprint("0<in 1>out"), "<in >out");
+    }
+
+    #[test]
+    fn brace_groups_are_printed_back() {
+        assert_eq!(reprint("{ a;b ; }"), "{ a; b; }");
+        assert_eq!(reprint("{ a & }"), "{ a & }");
+        assert_eq!(reprint("{\n a\n b\n} >out"), "{ a; b; } >out");
+        assert_eq!(reprint("{ { a; }; } | b"), "{ { a; }; } | b");
+    }
+
+    #[test]
+    fn a_brace_group_needs_its_separator() {
+        assert!(parses("{ a; }"));
+        assert!(parses("{ a\n}"));
+        assert!(parses("echo }"));
+        assert!(!parses("{ a }"));
+        assert!(!parses("{ }"));
+        assert!(!parses("{; }"));
+        assert!(!parses("{a; }"));
+    }
+
+    #[test]
+    fn functions_are_parsed_and_printed_back() {
+        assert_eq!(reprint("f(){ a; }"), "f() { a; }");
+        assert_eq!(reprint("f ( )\n\n( a ) >x <y"), "f() (a) >x <y");
+        assert_eq!(reprint("f() if a; then b; fi"), "f() if a; then b; fi");
+        assert!(parses("f() { a; } | b"));
+    }
+
+    #[test]
+    fn a_function_needs_a_name_and_a_compound_command() {
+        for input in [
+            "1a() { a; }",
+            "if() { a; }",
+            "'f'() { a; }",
+            "f\\() { a; }",
+            "export() { a; }",
+            "f() a",
+            "f() ",
+            "f(a) { b; }",
+            "X=1 f() { a; }",
+        ] {
+            assert!(!parses(input), "{input}");
+        }
+        // Not a definition: the `()` after arguments.
+        assert!(!parses("echo f() { a; }"));
+    }
+
+    #[test]
+    fn the_body_text_parses_again() {
+        let lines = vec!["f() { a; b & } >x 2>&1\n".to_string()];
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
+        let Some(Command::Function(definition)) = SyntaxTree::command(&tok) else {
+            panic!("not a function");
+        };
+
+        assert_eq!(definition.body_text(), "{ a; b & } >x 2>&1");
+        assert!(parses(&definition.body_text()));
+    }
+
+    /// The first command of `text`.
+    fn first_command(text: &str) -> Option<Command<'_>> {
+        let tok = crate::tokenizer::BufTokenizer::from_text(text);
+        SyntaxTree::command(&tok)
+    }
+
+    #[test]
+    fn a_here_document_takes_the_lines_after_its_own() {
+        let lines: Vec<String> = [
+            "cat <<-'E' >out
+",
+            "	a $x
+",
+            "	E
+",
+            "next
+",
+        ]
+        .map(String::from)
+        .to_vec();
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
+
+        let Some(Command::UnsubCommand(command)) = SyntaxTree::command(&tok) else {
+            panic!("not a simple command");
+        };
+        let Redirect::Here(here) = &command.redirections[0] else {
+            panic!("not a here-document");
+        };
+        assert_eq!((here.fd, here.strip_tabs, here.quoted), (0, true, true));
+        assert_eq!(here.delimiter, "E");
+        assert_eq!(here.body, "a $x\n");
+        assert_eq!(command.to_string(), "cat <<-'E' >out");
+
+        // The tokenizer goes from the operator's line to the line after the body.
+        SyntaxTree::newline_list(&tok);
+        assert_eq!(tok.next_token().map(|t| t.value), Some("next"));
+    }
+
+    #[test]
+    fn a_here_document_without_its_delimiter_is_incomplete() {
+        let lines = vec![
+            "cat <<EOF
+"
+            .to_string(),
+            "body
+"
+            .to_string(),
+        ];
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
+        assert_eq!(
+            SyntaxTree::parse(&tok).map(drop),
+            Err(ParseError::Incomplete)
+        );
+
+        // At the end of the input it ends there.
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
+        tok.set_final();
+        assert!(SyntaxTree::parse(&tok).is_ok());
+    }
+
+    #[test]
+    fn the_delimiter_loses_its_quotes() {
+        for (input, delimiter, quoted) in [
+            ("<<EOF", "EOF", false),
+            ("<<'E O'", "E O", true),
+            ("<<\\EOF", "EOF", true),
+            ("<<E\"O\"F", "EOF", true),
+            ("<<$x", "$x", false),
+        ] {
+            let text = format!("cat {input}\n{delimiter}\n");
+            let Some(Command::UnsubCommand(command)) = first_command(&text) else {
+                panic!("{input}");
+            };
+            let Redirect::Here(here) = &command.redirections[0] else {
+                panic!("{input}");
+            };
+            assert_eq!((here.delimiter.as_str(), here.quoted), (delimiter, quoted));
+        }
+    }
+
+    #[test]
+    fn the_body_text_keeps_the_here_documents() {
+        let lines: Vec<String> = [
+            "f() { cat <<A; cat <<-'B'; } >x\n",
+            "one\n",
+            "A\n",
+            "\ttwo\n",
+            "B\n",
+        ]
+        .map(String::from)
+        .to_vec();
+        let text = lines.concat();
+        let Some(Command::Function(definition)) = first_command(&text) else {
+            panic!("not a function");
+        };
+
+        let text = definition.body_text();
+        assert_eq!(text, "{ cat <<A; cat <<-'B'; } >x\none\nA\ntwo\nB\n");
+        // Printed as a command, only the line.
+        assert_eq!(definition.to_string(), "f() { cat <<A; cat <<-'B'; } >x");
+
+        let lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+        let text = lines.concat();
+        let tok = crate::tokenizer::BufTokenizer::from_text(&text);
+        assert!(SyntaxTree::parse(&tok).is_ok());
     }
 }

@@ -7,10 +7,12 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::PathBuf,
+    rc::Rc,
 };
 
 use crate::{
     expansion::Ifs,
+    history::History,
     nix::{self, Pid, SigHandler, Signal},
     syntax::{Parameter, Special},
 };
@@ -65,6 +67,13 @@ pub struct Var {
 #[derive(Debug, Clone, Default)]
 pub struct ShellEnv {
     vars: BTreeMap<String, Var>,
+    /// `set -a`: every variable that is assigned gets the export attribute.
+    /// Kept here, with the variables, so no way of assigning one can skip it.
+    allexport: bool,
+    /// `OPTIND` was assigned since `getopts` last looked: it starts over, at
+    /// the first character of the argument (`getopts` keeps its place inside a
+    /// group of options like `-abc`, which no variable can say).
+    optind_assigned: bool,
 }
 
 /// An assignment to, or the `unset` of, a readonly variable: a variable
@@ -130,6 +139,16 @@ pub struct Shell {
     pub pgid: Pid,
     pub terminal: RawFd,
     pub is_interactive: bool,
+    /// Job control is on (`set -m`, which an interactive shell starts with, when
+    /// it has a terminal): the jobs get process groups of their own and the
+    /// terminal. Independent of `is_interactive`; false in forked children.
+    /// Read it with [`Shell::job_control`].
+    job_control: bool,
+    /// The shell ignores the job-control signals (`SIGINT`, `SIGTSTP`...), so
+    /// the programs it starts must get them back to the default. Set by
+    /// `init_job_control`, which an interactive shell runs at startup and `set
+    /// -m` the first time; `set +m` in an interactive shell leaves it set.
+    ignores_job_signals: bool,
     // TODO: decide if tmodes should be incorporated in a safe struct
     /// Terminal modes of the shell, saved at startup. `None` when the shell is
     /// not interactive or they could not be read.
@@ -147,21 +166,37 @@ pub struct Shell {
     pub pid: Pid,
     /// `$!`: the pid of the most recent background command, if any.
     pub last_async: Option<Pid>,
-    /// The options that are on (`$-`, `set -o`). Only `Monitor` can be on for
-    /// now, in an interactive shell: the others have no behavior yet, so
-    /// turning them on is refused.
+    /// The options that are on (`$-`, `set -o`), changed by
+    /// [`Shell::set_option`] (which keeps `Monitor` and `Allexport` in step
+    /// with the state they stand for).
     pub options: BTreeSet<ShellOption>,
-    /// The aliases (§2.3.1), by name.
-    // TODO: filled by `alias`, used by the tokenizer (BUILTINS.md Phase 3).
+    /// The aliases (§2.3.1), by name: set by `alias`, substituted by the parser
+    /// (`alias::substitute`).
     pub aliases: BTreeMap<String, String>,
-    /// The traps that are set; a missing condition has its default action.
-    // TODO: set by `trap`; a subshell resets the ones that are not ignored
-    // (BUILTINS.md Phase 3).
+    /// The traps that are set, changed by [`Shell::set_trap`]; a missing
+    /// condition has its default action. A subshell resets the ones that are
+    /// not ignored ([`Shell::reset_traps`]).
     pub traps: BTreeMap<TrapCondition, TrapAction>,
-    /// Where utilities were found in `PATH`, by name.
-    // TODO: filled when a utility is looked up and by `hash`, cleared when
-    // `PATH` changes (BUILTINS.md `hash`).
-    pub hashed: BTreeMap<String, PathBuf>,
+    /// The signals that were ignored when the shell started: a trap on one of
+    /// them is silently not set (§2.14 `trap`), and they stay ignored.
+    startup_ignored: BTreeSet<Signal>,
+    /// Where utilities were found in `PATH`, by name: filled when a program is
+    /// run by its name and by `hash`, emptied by `hash -r` and when `PATH`
+    /// changes. Use [`Shell::hash_table`], which keeps it in step with `PATH`.
+    hashed: BTreeMap<String, PathBuf>,
+    /// The value `PATH` had when `hashed` was filled (`None`: unset).
+    hashed_for: Option<String>,
+    /// The functions (§2.9.5), by name. The AST borrows from its input, so a
+    /// function keeps the source text of its body (the compound command and its
+    /// redirections, printed back by `Display`), parsed again on each call; the
+    /// `Rc` lets a call keep the text while the function body redefines or
+    /// unsets the function.
+    pub functions: BTreeMap<String, Rc<str>>,
+    /// `getopts`: how many characters of the argument `OPTIND` names it has
+    /// already taken (`-abc` after `a`: 2); 0 at the start of an argument.
+    pub getopts_offset: usize,
+    /// The command history (`fc`), only filled by an interactive shell.
+    pub history: History,
 }
 
 /// Variables set for the duration of a command (the `VAR=x` prefixes of a
@@ -184,8 +219,15 @@ pub struct Shell {
 #[derive(Debug)]
 pub struct TempVarsGuard<'s> {
     shell: &'s mut Shell,
-    saved: Vec<(String, Option<Var>)>,
+    saved: SavedVars,
 }
+
+/// What the variables set by [`Shell::set_vars`] were, to put them back with
+/// [`Shell::restore_vars`]: for a caller that can't keep the shell borrowed
+/// while the variables are set (a function call).
+#[must_use = "the variables stay set until they are restored"]
+#[derive(Debug, Default)]
+pub struct SavedVars(Vec<(String, Option<Var>)>);
 
 /// Signals ignored by an interactive shell, the children restore them to the default.
 pub const JOB_CONTROL_SIGNALS: [Signal; 5] = [
@@ -334,8 +376,20 @@ impl ShellEnv {
     /// none, an exported one stays exported.
     pub fn assign(&mut self, name: &str, value: impl Into<String>) -> Result<(), ReadonlyError> {
         self.check_assignable(name)?;
-        self.entry(name).value = Value::Set(value.into());
+        let allexport = self.allexport;
+        self.optind_assigned |= name == "OPTIND";
+        let var = self.entry(name);
+        var.value = Value::Set(value.into());
+        if allexport {
+            var.attr.exported = true;
+        }
         Ok(())
+    }
+
+    /// Whether `OPTIND` was assigned since the last call, and forget it
+    /// (`getopts`).
+    pub fn take_optind_assigned(&mut self) -> bool {
+        std::mem::take(&mut self.optind_assigned)
     }
 
     /// `export name[=value]`: add the export attribute, and set the value when
@@ -360,10 +414,13 @@ impl ShellEnv {
             self.check_assignable(name)?;
         }
 
+        let allexport = self.allexport;
         let var = self.entry(name);
         var.attr.readonly = true;
         if let Some(value) = value {
             var.value = Value::Set(value);
+            // `set -a`: also an assignment (like dash).
+            var.attr.exported |= allexport;
         }
         Ok(())
     }
@@ -412,52 +469,97 @@ impl Shell {
         &mut self,
         vars: impl IntoIterator<Item = (&'a str, String)>,
     ) -> Result<TempVarsGuard<'_>, ReadonlyError> {
-        // Filled one variable at a time: on an error, dropping it restores the
-        // ones before.
-        let mut guard = TempVarsGuard {
-            shell: self,
-            saved: Vec::new(),
-        };
+        let saved = self.set_vars(vars)?;
+
+        Ok(TempVarsGuard { shell: self, saved })
+    }
+
+    /// Set variables, exported, and give back what they were, for
+    /// [`restore_vars`](Self::restore_vars). A readonly variable is an error,
+    /// and the ones already set are put back.
+    pub fn set_vars<'a>(
+        &mut self,
+        vars: impl IntoIterator<Item = (&'a str, String)>,
+    ) -> Result<SavedVars, ReadonlyError> {
+        let mut saved = SavedVars::default();
 
         for (name, value) in vars {
-            let env = &mut guard.shell.env;
-            env.check_assignable(name)?;
+            if let Err(e) = self.env.check_assignable(name) {
+                self.restore_vars(saved);
+                return Err(e);
+            }
 
             // Not readonly, it was checked.
             let attr = VarAttr {
                 exported: true,
                 readonly: false,
             };
-            let old = env.vars.insert(
+            let old = self.env.vars.insert(
                 name.to_string(),
                 Var {
                     value: Value::Set(value),
                     attr,
                 },
             );
-            guard.saved.push((name.to_string(), old));
+            saved.0.push((name.to_string(), old));
         }
 
-        Ok(guard)
+        Ok(saved)
+    }
+
+    /// Put back the variables [`set_vars`](Self::set_vars) changed.
+    pub fn restore_vars(&mut self, saved: SavedVars) {
+        let vars = &mut self.env.vars;
+
+        // Backwards: with `x=1 x=2 cmd` the first saved value is the original.
+        for (name, var) in saved.0.into_iter().rev() {
+            match var {
+                Some(var) => vars.insert(name, var),
+                None => vars.remove(&name),
+            };
+        }
     }
 
     /// The shell's state at startup. `name` is `$0` and `positional` the
     /// arguments. It is interactive when it reads commands from a terminal
     /// (`may_be_interactive`: not with `-c` or a script); then it makes sure it
     /// runs as the foreground job before going on.
-    pub fn new(may_be_interactive: bool, name: String, positional: Vec<String>) -> Self {
+    ///
+    /// Like sh says, a shell reading its commands from the standard input is
+    /// interactive when stdin and stderr are terminals; `forced` (`rush -i`)
+    /// makes it interactive anyway, also with `-c` or a script. Job control
+    /// needs a terminal on stdin: without one an interactive shell has none.
+    pub fn new(
+        may_be_interactive: bool,
+        forced: bool,
+        name: String,
+        positional: Vec<String>,
+    ) -> Self {
         // See if we are running interactively.
         let terminal = io::stdin().as_raw_fd();
-        let is_interactive = may_be_interactive && nix::isatty(terminal);
+        let is_tty = nix::isatty(terminal);
+        let is_interactive =
+            forced || (may_be_interactive && is_tty && nix::isatty(io::stderr().as_raw_fd()));
 
+        // TODO: dont use with_env, return the shell directly at the end, where the way we build it
+        // is explicit
         let mut shell = Self::with_env(ShellEnv::from_env(), name, positional);
         shell.terminal = terminal;
         shell.is_interactive = is_interactive;
         shell.init_variables();
 
-        if is_interactive {
-            shell.options.insert(ShellOption::Monitor);
+        // Before the job-control signals are ignored by the shell itself.
+        // `SIGPIPE` is ignored by Rust's runtime, not by whoever started the
+        // shell: programs get it back as default.
+        shell.startup_ignored = (1..32)
+            .filter_map(|n| Signal::try_from(n).ok())
+            .filter(|&sig| sig != Signal::SIGPIPE && nix::is_ignored(sig))
+            .collect();
+
+        if is_interactive && is_tty {
             shell.init_job_control();
+            shell.job_control = true;
+            shell.options.insert(ShellOption::Monitor);
         }
 
         shell
@@ -470,6 +572,8 @@ impl Shell {
             pgid: nix::getpgrp(),
             terminal: libc::STDIN_FILENO,
             is_interactive: false,
+            job_control: false,
+            ignores_job_signals: false,
             tmodes: None,
             env,
             name,
@@ -479,8 +583,13 @@ impl Shell {
             last_async: None,
             options: BTreeSet::new(),
             aliases: BTreeMap::new(),
+            history: History::new(),
             traps: BTreeMap::new(),
+            startup_ignored: BTreeSet::new(),
             hashed: BTreeMap::new(),
+            hashed_for: None,
+            functions: BTreeMap::new(),
+            getopts_offset: 0,
         }
     }
 
@@ -525,6 +634,18 @@ impl Shell {
         }
     }
 
+    /// The table of remembered utility locations. A change of `PATH` since it
+    /// was filled empties it first (the check is by value, so, unlike dash,
+    /// assigning `PATH` its own value keeps the table).
+    pub fn hash_table(&mut self) -> &mut BTreeMap<String, PathBuf> {
+        let path = self.env.get("PATH");
+        if self.hashed_for.as_deref() != path {
+            self.hashed.clear();
+            self.hashed_for = path.map(String::from);
+        }
+        &mut self.hashed
+    }
+
     /// `$-`: the letters of the options that are on, `i` first when
     /// interactive.
     pub fn option_flags(&self) -> String {
@@ -534,15 +655,187 @@ impl Shell {
         interactive.into_iter().chain(letters).collect()
     }
 
-    /// Turn an option on or off (`set -e`, `set +e`, `rush -e`). None of them
-    /// has a behavior yet, so only a change that leaves it as it is succeeds
-    /// (`set +e`, `set -m` in an interactive shell): a script must not run on
-    /// believing `-e` or `-u` is on. The error is the message.
-    pub fn set_option(&mut self, opt: ShellOption, on: bool) -> Result<(), String> {
-        if self.options.contains(&opt) == on {
-            return Ok(());
+    /// Whether job control is on (`set -m`).
+    pub fn job_control(&self) -> bool {
+        self.job_control
+    }
+
+    /// Whether the shell ignores the job-control signals: the programs it
+    /// starts must be given the default handling back.
+    pub fn ignores_job_signals(&self) -> bool {
+        self.ignores_job_signals
+    }
+
+    /// Enter a command in the history list, keeping `HISTSIZE` entries
+    /// ([`History::DEFAULT_SIZE`] when it is unset or not a number).
+    pub fn add_history(&mut self, command: &str) {
+        let size = self
+            .env
+            .get("HISTSIZE")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(History::DEFAULT_SIZE);
+        self.history.add(command, size);
+    }
+
+    /// Set (`Some`) or reset (`None`, the default action) the trap of a
+    /// condition, and the disposition of its signal: `Catch` for a command
+    /// (the executor runs it, `Executor::run_traps`), ignored for `''`. Does
+    /// nothing, silently, for a signal that was ignored when a non-interactive
+    /// shell started (§2.14 `trap`).
+    pub fn set_trap(&mut self, condition: TrapCondition, action: Option<TrapAction>) {
+        if let TrapCondition::Signal(sig) = condition
+            && !self.is_interactive
+            && self.startup_ignored.contains(&sig)
+        {
+            return;
         }
-        Err(format!("{}: not implemented yet", opt.flag(on)))
+
+        match action {
+            Some(action) => self.traps.insert(condition, action),
+            None => self.traps.remove(&condition),
+        };
+
+        if let TrapCondition::Signal(sig) = condition {
+            self.apply_signal(sig);
+        }
+    }
+
+    /// Put the disposition of the signal as its trap says: caught for a
+    /// command, ignored for `''`; without a trap what the shell itself wants,
+    /// ignored when it was at startup or for the job-control signals of an
+    /// interactive shell, the default otherwise.
+    pub fn apply_signal(&self, sig: Signal) {
+        let handler = match self.traps.get(&TrapCondition::Signal(sig)) {
+            Some(TrapAction::Command(_)) => SigHandler::Catch,
+            Some(TrapAction::Ignore) => SigHandler::Ignore,
+            None if self.startup_ignored.contains(&sig) => SigHandler::Ignore,
+            None if self.ignores_job_signals && JOB_CONTROL_SIGNALS.contains(&sig) => {
+                SigHandler::Ignore
+            }
+            None => SigHandler::Default,
+        };
+
+        if let Err(e) = nix::signal(sig, handler) {
+            eprintln!("signal({sig:?}): {e}");
+        }
+    }
+
+    /// The signal is ignored by the user (`trap '' sig`) or since the shell
+    /// started: a program started by the shell must not get the default back.
+    pub fn keeps_ignored(&self, sig: Signal) -> bool {
+        self.traps.get(&TrapCondition::Signal(sig)) == Some(&TrapAction::Ignore)
+            || self.startup_ignored.contains(&sig)
+    }
+
+    /// Whether a command is trapped on the signal.
+    pub fn has_trap(&self, sig: Signal) -> bool {
+        matches!(
+            self.traps.get(&TrapCondition::Signal(sig)),
+            Some(TrapAction::Command(_))
+        )
+    }
+
+    /// Whether any signal has a command trapped.
+    pub fn has_signal_traps(&self) -> bool {
+        self.traps
+            .keys()
+            .any(|c| matches!(c, TrapCondition::Signal(sig) if self.has_trap(*sig)))
+    }
+
+    /// Entering a subshell (§2.12): the traps that are not ignored go back to
+    /// the default action, the ignored ones stay (`$(trap)` lists only those,
+    /// like dash, which POSIX allows). The signals ignored in the parent stay
+    /// so, and what it caught gets its default disposition.
+    pub fn reset_traps(&mut self) {
+        let caught: Vec<Signal> = self
+            .traps
+            .iter()
+            .filter_map(|(condition, action)| match (condition, action) {
+                (TrapCondition::Signal(sig), TrapAction::Command(_)) => Some(*sig),
+                _ => None,
+            })
+            .collect();
+
+        self.traps.retain(|_, action| *action == TrapAction::Ignore);
+        for sig in caught {
+            self.apply_signal(sig);
+        }
+    }
+
+    /// The child of a non-interactive shell that runs a list asynchronously
+    /// ignores `SIGINT` and `SIGQUIT` (§2.11), and can't trap them.
+    pub fn ignore_at_start(&mut self, sigs: &[Signal]) {
+        self.startup_ignored.extend(sigs);
+    }
+
+    /// Stop using job control, in a forked child: it keeps the process group
+    /// and the signals handling it was forked with, but never touches the
+    /// terminal.
+    pub fn leave_job_control(&mut self) {
+        self.is_interactive = false;
+        self.job_control = false;
+        self.ignores_job_signals = false;
+        self.pgid = nix::getpgrp();
+    }
+
+    /// `set -n` does nothing in an interactive shell (sh, `-n`: "ignored if
+    /// the shell is interactive"), so a typo can't leave it unusable.
+    pub fn noexec(&self) -> bool {
+        self.options.contains(&ShellOption::Noexec) && !self.is_interactive
+    }
+
+    /// Whether an option is on.
+    pub fn has_option(&self, opt: ShellOption) -> bool {
+        self.options.contains(&opt)
+    }
+
+    /// Turn an option on or off (`set -e`, `set +e`, `rush -e`). The error is
+    /// the message, for `-m` without a terminal: like dash ("can't access tty;
+    /// job control turned off") the option stays off.
+    pub fn set_option(&mut self, opt: ShellOption, on: bool) -> Result<(), String> {
+        match opt {
+            ShellOption::Monitor => return self.set_monitor(on),
+            ShellOption::Allexport => self.env.allexport = on,
+            _ => {}
+        }
+
+        if on {
+            self.options.insert(opt);
+        } else {
+            self.options.remove(&opt);
+        }
+        Ok(())
+    }
+
+    /// `set -m` / `set +m`. Turning job control on needs a terminal on stdin,
+    /// and takes it like an interactive shell does at startup (once: the
+    /// signals stay ignored after a `+m` in an interactive shell). Turning it
+    /// off in a shell that isn't interactive gives the signals back.
+    fn set_monitor(&mut self, on: bool) -> Result<(), String> {
+        if on {
+            if self.job_control {
+                return Ok(());
+            }
+            if !nix::isatty(libc::STDIN_FILENO) {
+                return Err("can't access tty; job control turned off".to_string());
+            }
+            if !self.ignores_job_signals {
+                self.init_job_control();
+            }
+            self.job_control = true;
+            self.options.insert(ShellOption::Monitor);
+        } else {
+            self.job_control = false;
+            self.options.remove(&ShellOption::Monitor);
+
+            if !self.is_interactive && self.ignores_job_signals {
+                for sig in JOB_CONTROL_SIGNALS {
+                    let _ = nix::signal(sig, SigHandler::Default);
+                }
+                self.ignores_job_signals = false;
+            }
+        }
+        Ok(())
     }
 
     /// The fds the shell opened for itself (the copy of the terminal). They are
@@ -557,12 +850,17 @@ impl Shell {
     }
 
     fn init_job_control(&mut self) {
+        self.ignores_job_signals = true;
+
         // Keep the terminal on an fd of its own: children take the terminal in
         // `pre_exec`, when their stdin may already be a pipe or /dev/null.
-        // Close-on-exec keeps it from leaking into the programs.
-        match nix::dup_cloexec(self.terminal, 10) {
-            Ok(fd) => self.terminal = fd,
-            Err(e) => eprintln!("fcntl({}, F_DUPFD_CLOEXEC): {e}", self.terminal),
+        // Close-on-exec keeps it from leaking into the programs. Once: a later
+        // `set -m` after a `set +m` finds it done.
+        if self.terminal <= libc::STDERR_FILENO {
+            match nix::dup_cloexec(self.terminal, 10) {
+                Ok(fd) => self.terminal = fd,
+                Err(e) => eprintln!("fcntl({}, F_DUPFD_CLOEXEC): {e}", self.terminal),
+            }
         }
 
         // Loop until we are in the foreground.
@@ -635,15 +933,8 @@ impl DerefMut for TempVarsGuard<'_> {
 
 impl Drop for TempVarsGuard<'_> {
     fn drop(&mut self) {
-        let vars = &mut self.shell.env.vars;
-
-        // Backwards: with `x=1 x=2 cmd` the first saved value is the original.
-        for (name, var) in self.saved.drain(..).rev() {
-            match var {
-                Some(var) => vars.insert(name, var),
-                None => vars.remove(&name),
-            };
-        }
+        let saved = std::mem::take(&mut self.saved);
+        self.shell.restore_vars(saved);
     }
 }
 

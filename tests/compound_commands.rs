@@ -136,20 +136,24 @@ fn exit_inside_if_exits_the_shell() {
 
 #[test]
 fn reserved_words_only_where_a_command_starts() {
-    let output = run_shell("then echo x\necho if then fi\n'if' x\nX=1 fi\n");
+    let output = run_shell("echo if then fi\n'if' x\nX=1 fi\nthen echo x\necho after\n");
 
+    // The syntax error of the last line exits the shell, the others ran.
     assert!(stderr(&output).contains("rush: syntax error"));
     assert_eq!(stdout(&output), "if then fi\n");
+    assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("rush: if: command not found"));
     assert!(stderr(&output).contains("rush: fi: command not found"));
 }
 
 #[test]
 fn an_if_without_fi_is_a_syntax_error() {
+    // The `if` goes on to the next lines looking for its `fi`: nothing runs.
     let output = run_shell("if true; then echo a\necho after\n");
 
-    assert!(stderr(&output).contains("rush: syntax error"));
-    assert_eq!(stdout(&output), "after\n");
+    assert!(stderr(&output).contains("rush: syntax error: unexpected end of file"));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -207,7 +211,7 @@ fn an_expansion_error_in_the_word_list_exits_a_script() {
 
     assert!(stderr(&output).contains("rush: u: boom"));
     assert_eq!(stdout(&output), "");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -216,15 +220,17 @@ fn a_readonly_loop_variable_exits_a_script() {
 
     assert!(stderr(&output).contains("rush: r: readonly variable"));
     assert_eq!(stdout(&output), "");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
 fn a_bad_for_loop_variable_is_a_syntax_error() {
     let output = run_shell("for 1x in a; do echo x; done\necho after\n");
 
+    // A syntax error exits a non-interactive shell (§2.8.1, like dash).
     assert!(stderr(&output).contains("rush: syntax error"));
-    assert_eq!(stdout(&output), "after\n");
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(2));
 }
 
 // The `while`/`until` tests loop over the positional parameters with `shift`,
@@ -289,7 +295,8 @@ fn a_while_without_do_is_a_syntax_error() {
     let output = run_shell("while true do echo; done\necho after\n");
 
     assert!(stderr(&output).contains("rush: syntax error"));
-    assert_eq!(stdout(&output), "after\n");
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -304,8 +311,7 @@ fn case_runs_the_first_matching_item() {
 
 #[test]
 fn case_spans_lines_inside_eval() {
-    let output =
-        run_shell("eval \"$(printf 'case z in\\na) echo A;;\\n*) echo star\\nesac')\"\n");
+    let output = run_shell("eval \"$(printf 'case z in\\na) echo A;;\\n*) echo star\\nesac')\"\n");
 
     assert_eq!(stdout(&output), "star\n");
 }
@@ -314,7 +320,7 @@ fn case_spans_lines_inside_eval() {
 fn case_patterns_are_patterns() {
     let output = run_shell(
         "for w in abc a bx 'a*'; do \
-         case $w in ?) echo $w one;; [a-c]x) echo $w bracket;; a*) echo $w star;; esac; \
+         case $w in ?) echo \"$w\" one;; [a-c]x) echo \"$w\" bracket;; a*) echo \"$w\" star;; esac; \
          done\n",
     );
 
@@ -400,7 +406,7 @@ fn an_expansion_error_in_case_exits_a_script() {
 
     assert!(stderr(&output).contains("rush: u: boom"));
     assert_eq!(stdout(&output), "");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -409,7 +415,7 @@ fn an_expansion_error_in_a_pattern_exits_a_script() {
 
     assert!(stderr(&output).contains("rush: u: boom"));
     assert_eq!(stdout(&output), "");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -417,5 +423,76 @@ fn a_bare_esac_pattern_is_a_syntax_error() {
     let output = run_shell("case esac in esac) echo x;; esac\necho after\n");
 
     assert!(stderr(&output).contains("rush: syntax error"));
-    assert_eq!(stdout(&output), "after\n");
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(2));
+}
+
+// ---- brace groups ----
+
+#[test]
+fn a_brace_group_runs_in_the_current_shell() {
+    let output = run_shell("X=1\n{ X=2; cd /; }\necho $X $PWD\n");
+
+    assert_eq!(stdout(&output), "2 /\n");
+}
+
+#[test]
+fn a_brace_group_has_the_status_of_its_last_command() {
+    let output = run_shell("{ true; false; }\necho $?\n{ false; true; }\necho $?\n");
+
+    assert_eq!(stdout(&output), "1\n0\n");
+}
+
+#[test]
+fn a_brace_group_can_span_lines() {
+    let output = run_shell("{\n  echo one\n  echo two\n}\necho three\n");
+
+    assert_eq!(stdout(&output), "one\ntwo\nthree\n");
+}
+
+#[test]
+fn a_brace_group_needs_a_separator_before_the_closing_brace() {
+    // `}` is a reserved word only where a command could start.
+    let output = run_shell("{ echo a }\n");
+
+    assert!(stderr(&output).contains("rush: syntax error"));
+    assert_eq!(stdout(&output), "");
+
+    let output = run_shell("{ echo a; }\necho }\n{ echo b & }\n");
+
+    assert_eq!(stdout(&output), "a\n}\nb\n");
+}
+
+#[test]
+fn the_redirections_after_a_brace_group_apply_to_all_of_it() {
+    let dir = test_dir("brace_group_redirections");
+    let output = run_shell_in(
+        "{ echo a; echo b; } > out\n{ cat; cat; } < out\n{ echo err >&2; } 2>&1 | tr a-z A-Z\n",
+        &dir,
+    );
+
+    assert_eq!(stdout(&output), "a\nb\nERR\n");
+}
+
+#[test]
+fn a_brace_group_in_a_pipeline_is_forked() {
+    let output =
+        run_shell("X=1\n{ X=2; echo a; } | cat\n{ echo b; echo c; } | tr a-z A-Z\necho $X\n");
+
+    assert_eq!(stdout(&output), "a\nB\nC\n1\n");
+}
+
+#[test]
+fn a_brace_group_is_incomplete_until_it_is_closed() {
+    let output = run_shell("{ echo a\n");
+
+    assert!(stderr(&output).contains("rush: syntax error: unexpected end of file"));
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn break_crosses_a_brace_group() {
+    let output = run_shell("for i in 1 2; do { echo $i; break; }; echo no; done\necho done\n");
+
+    assert_eq!(stdout(&output), "1\ndone\n");
 }

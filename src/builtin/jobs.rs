@@ -30,7 +30,8 @@ use crate::{
 #[derive(Debug, Parser)]
 #[command(verbatim_doc_comment, override_usage = "jobs [-l|-p] [job_id...]")]
 pub(super) struct Args {
-    /// Also print the process ID of each job (its process group leader).
+    /// Also print the process ID of each job (its process group leader), and the
+    /// other processes of the job on lines of their own.
     #[arg(short = 'l', conflicts_with = "pids")]
     long: bool,
     /// Print only the process ID of each job (its process group leader).

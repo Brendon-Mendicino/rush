@@ -42,12 +42,17 @@ fn readonly_again_without_a_value_is_fine() {
     assert_eq!(stdout(&output), "ok\n");
 }
 
-/// The script `readonly X=1`, then `command`: it exits with 1 on the error, and
-/// `echo after` never runs.
+/// The script `readonly X=1`, then `command`: it exits on the error (with 2, like
+/// dash, for an assignment error), and `echo after` never runs.
 fn assert_exits(command: &str) {
+    assert_exits_with(command, 2);
+}
+
+/// As `assert_exits`, with the status of the shell.
+fn assert_exits_with(command: &str, status: i32) {
     let output = run_shell(&format!("readonly X=1\n{command}\necho after\n"));
 
-    assert_eq!(output.status.code(), Some(1), "{command}");
+    assert_eq!(output.status.code(), Some(status), "{command}");
     // `rush: X: ...` for an assignment, `rush: <builtin>: X: ...` for a built-in.
     assert!(
         stderr(&output).contains("X: readonly variable"),
@@ -75,8 +80,9 @@ fn a_prefix_of_a_builtin_exits_the_shell() {
 
 #[test]
 fn readonly_with_a_new_value_exits_the_shell() {
-    assert_exits("readonly X=2");
-    assert_exits("export X=2");
+    // The error of the built-in itself: status 1 (dash: 2).
+    assert_exits_with("readonly X=2", 1);
+    assert_exits_with("export X=2", 1);
 }
 
 #[test]

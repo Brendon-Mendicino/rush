@@ -58,9 +58,13 @@ fn backquotes() {
 
 #[test]
 fn other_characters_are_part_of_words() {
-    let output = run_shell("echo * ? [x] ~ { } € !x a=b %@\n");
+    // In an empty directory, where the patterns match nothing.
+    let output = common::run_shell_in(
+        "echo * ? [x] a~ { } € !x a=b %@\n",
+        &common::test_dir("other_characters_are_part_of_words"),
+    );
 
-    assert_eq!(stdout(&output), "* ? [x] ~ { } € !x a=b %@\n");
+    assert_eq!(stdout(&output), "* ? [x] a~ { } € !x a=b %@\n");
 }
 
 #[test]
@@ -97,5 +101,13 @@ fn a_double_semicolon_is_a_syntax_error() {
     let output = run_shell("echo a ;; echo b\necho after\n");
 
     assert!(stderr(&output).contains("rush: syntax error"));
-    assert_eq!(stdout(&output), "after\n");
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_hash_after_a_command_substitution_is_part_of_the_word() {
+    let output = run_shell("echo $(echo a)#b $((1))#c\n(echo sub)#comment\necho `echo x`#d\n");
+
+    assert_eq!(stdout(&output), "a#b 1#c\nsub\nx#d\n");
 }

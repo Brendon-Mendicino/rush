@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{run_shell, stdout};
+use common::{run_shell, stderr, stdout};
 
 #[test]
 fn runs_pipelines() {
@@ -36,4 +36,14 @@ fn bang_negates_the_whole_pipeline() {
     let output = run_shell("! ls /nonexistent-rush 2>&1 | cat > /dev/null || echo negated\n");
 
     assert_eq!(stdout(&output), "negated\n");
+}
+
+/// §2.8.1: an expansion error in a command of a pipeline only fails that
+/// command (it is a subshell environment of its own), with 2 like dash.
+#[test]
+fn an_expansion_error_fails_only_its_command() {
+    let output = run_shell("cat </dev/null | echo ${x?}\necho $?\n");
+
+    assert_eq!(stdout(&output), "2\n");
+    assert!(stderr(&output).contains("rush: x: parameter not set"));
 }

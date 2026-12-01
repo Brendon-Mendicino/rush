@@ -8,7 +8,7 @@
 
 use clap::Parser;
 
-use crate::builtin::{Builtin, BuiltinResult, ENDL, Status, cd};
+use crate::builtin::{Builtin, BuiltinResult, ENDL, Error, Status, cd, parse_options};
 
 /// Print the name of the working directory.
 ///
@@ -25,6 +25,7 @@ use crate::builtin::{Builtin, BuiltinResult, ENDL, Status, cd};
 ///   >0  an error occurred, nothing is written to standard output
 #[derive(Debug, Parser)]
 #[command(verbatim_doc_comment, override_usage = "pwd [-L|-P]")]
+#[allow(dead_code)] // only the help text: the arguments are read by `parse_options`
 pub(super) struct Args {
     /// Print $PWD if it names the working directory (default).
     #[arg(short = 'L', overrides_with = "physical")]
@@ -35,9 +36,16 @@ pub(super) struct Args {
 }
 
 pub fn pwd(bi: &mut Builtin) -> BuiltinResult {
-    let args: Args = bi.parse()?;
+    const USAGE: &str = "pwd [-L|-P]";
+    let (options, operands) = parse_options(&bi.args[1..], "LP", USAGE)?;
+    if !operands.is_empty() {
+        // dash ignores them.
+        return Err(Error::new(2, format!("too many arguments\nusage: {USAGE}")));
+    }
+    // The last one wins.
+    let physical = options.last().is_some_and(|(letter, _)| *letter == 'P');
 
-    let cwd = if args.physical {
+    let cwd = if physical {
         cd::current_dir()?
     } else {
         cd::logical_cwd(&bi.shell.env)?
