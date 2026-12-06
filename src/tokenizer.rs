@@ -7,7 +7,6 @@ use std::{
 use regex::Regex;
 
 use crate::{
-    alias::Aliases,
     lines::Lines,
     source::{SourceId, Span},
 };
@@ -137,6 +136,9 @@ enum Scan {
     RanOut,
 }
 
+// TODO: do a review of the UnbufferedTokenizer and normal tokenizer, to decide what to keep and
+// what not to keep from the struct, decice if they could be merged
+
 /// The tokenizer of one line of the input. It sees the rest of the input too
 /// (`whole`), because an arithmetic expansion and a backquoted command can
 /// span lines: such a token is a slice over several lines, and the tokenizer
@@ -177,44 +179,9 @@ struct TokState<'a> {
     /// line (§2.7.4: the body starts after the next newline): the tokenizer
     /// skips them when it goes to the next line.
     here_lines: usize,
-}
-
-/// What the parser's attempts leave behind for the one that reports the error:
-/// the clones of a `BufTokenizer` (made to backtrack) all share it.
-#[derive(Debug, Default)]
-struct ParseTrace {
-    /// Some attempt asked for a token after the last one of the input.
-    reached_end: Cell<bool>,
-    /// Some `${...}` is malformed (not just unfinished).
-    bad_substitution: Cell<Option<Span>>,
-    /// The alias substitution this parse is looking for (see `alias`).
-    aliases: RefCell<Option<Aliases>>,
-    /// The furthest place where an attempt failed: where the syntax error is.
-    failure: RefCell<Option<Failure>>,
-    /// The constructs the parser is inside of (`if`, a quote...), the
-    /// innermost last: what an input that ends too early leaves open.
-    open: RefCell<Vec<(Span, &'static str)>>,
-}
-
-/// Where the parser gave up: the furthest token an attempt could not take,
-/// and what the attempts looked for there. A backtracking parser reports the
-/// error there: every alternative failed, the one that got furthest is the
-/// one the input was meant to be.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failure {
-    /// Where the token is (`None` at the end of the input, when no token
-    /// says where: a here-document without its delimiter line).
-    pub span: Option<Span>,
-    /// The token is the end of the input.
-    pub at_end: bool,
-    /// The token as written.
-    pub text: String,
-    /// What the attempts looked for there (`` `then` ``, `` `)` ``), in the
-    /// order they did.
-    pub expected: Vec<String>,
-    /// At the end: the innermost construct still open there (its opening
-    /// word or character, and what it is).
-    pub open: Option<(Span, &'static str)>,
+    /// A `$((` or a backquote ran into the end of the input since the parser
+    /// last asked (`Tokenizer::take_ran_out`).
+    ran_out: bool,
 }
 
 /// The tokenizer of the whole input, line by line.
@@ -222,7 +189,6 @@ pub struct Failure {
 pub struct BufTokenizer<'a> {
     state: RefCell<TokState<'a>>,
     prev_state: RefCell<Option<TokState<'a>>>,
-    trace: Rc<ParseTrace>,
 }
 
 pub trait Tokenizer<'a>: Iterator<Item = Token<'a>> + Clone {
@@ -231,58 +197,25 @@ pub trait Tokenizer<'a>: Iterator<Item = Token<'a>> + Clone {
 
     fn merge(&self, tok: Self);
 
-    /// Some attempt of the parser (also one that was backtracked) reached the end
-    /// of the input looking for a token: when the parse failed, more input could
-    /// make it succeed. A tokenizer that doesn't keep track says `false`.
-    fn reached_end(&self) -> bool {
-        false
-    }
-
     /// The token just read was the end of a `$(...)`: a `#` right after it
     /// belongs to the word (`$(a)#b`), it is not a comment (the `)` of a
     /// subshell ends the word, `(a)#b` has a comment).
     fn word_continues(&self) {}
 
-    /// Record that a `${...}` is malformed, for the error message.
-    fn note_bad_substitution(&self, _at: Span) {}
-
-    /// An attempt could not take `token`, where it looked for `expected` (when
-    /// it is worth saying): kept when no attempt failed further.
-    fn note_failure(&self, _token: &Token<'a>, _expected: Option<String>) {}
-
-    /// An attempt needs input after the end (a here-document's body).
-    fn note_failure_at_end(&self) {}
-
-    /// The parser starts to read a construct that something must close (an
-    /// `if`, a quote): `what` it is, opened at `at`. Until `leave_construct`.
-    fn enter_construct(&self, _at: Span, _what: &'static str) {}
-
-    /// The parser is done with the innermost construct it entered.
-    fn leave_construct(&self) {}
-
-    /// The furthest failure noted.
-    fn failure(&self) -> Option<Failure> {
-        None
+    /// A `$((` or a backquote ran into the end of the input in the reads since
+    /// the last call: with more input it could be one. The parser asks after
+    /// each read.
+    fn take_ran_out(&self) -> bool {
+        false
     }
-
-    /// The `${` of a `${...}` recorded as malformed.
-    fn bad_substitution(&self) -> Option<Span> {
-        None
-    }
-
-    /// The parser found `word`, the token of a word of one unquoted literal,
-    /// where a command name goes
-    /// (`command`) or among the arguments of a command: a tokenizer that looks
-    /// for the aliases to substitute (§2.3.1) notes it.
-    fn alias_word(&self, _word: &Token<'a>, _command: bool) {}
 
     /// Read the body of a here-document (§2.7.4): the lines after the current
     /// one (and after the bodies already read for it) up to the one that is
     /// `delimiter`, with leading tabs removed from them when `strip_tabs`
     /// (`<<-`). The tokenizer skips those lines when it reaches them. `None`
-    /// when the delimiter line is not in the input (yet): that counts as
-    /// reaching the end, unless the input is final, where the body ends there.
-    /// A tokenizer without more lines has none.
+    /// when the delimiter line is not in the input (yet), unless the input is
+    /// final (`Lines::final_input`), where the body ends there. A tokenizer
+    /// without more lines has none.
     fn here_body(&self, _delimiter: &str, _strip_tabs: bool) -> Option<String> {
         None
     }
@@ -304,21 +237,6 @@ pub trait Tokenizer<'a>: Iterator<Item = Token<'a>> + Clone {
             Some(token) => token.t_type == TokenType::Eof,
             None => false,
         }
-    }
-
-    fn next_if_type_in(&self, mode: Mode, t_type: TokenType) -> Option<Token<'a>> {
-        match self.peek_in(mode) {
-            Some(t) if t.t_type == t_type => self.next_token_in(mode),
-            Some(t) => {
-                self.note_failure(&t, t_type.describe().map(String::from));
-                None
-            }
-            None => None,
-        }
-    }
-
-    fn next_if_type(&self, t_type: TokenType) -> Option<Token<'a>> {
-        self.next_if_type_in(Mode::Normal, t_type)
     }
 }
 
@@ -565,44 +483,6 @@ impl TokenType {
     }
 }
 
-impl ParseTrace {
-    /// Keep `failure` when it is further than the one kept (the end of the
-    /// input is the furthest place), or add what it expected when it is at
-    /// the same place.
-    fn fail(&self, failure: Failure) {
-        let place = |failure: &Failure| {
-            if failure.at_end {
-                usize::MAX
-            } else {
-                failure.span.map_or(0, |span| span.start)
-            }
-        };
-
-        let mut kept = self.failure.borrow_mut();
-        match &mut *kept {
-            Some(old) if place(old) > place(&failure) => {}
-            Some(old) if place(old) == place(&failure) => {
-                for expected in failure.expected {
-                    if !old.expected.contains(&expected) {
-                        old.expected.push(expected);
-                    }
-                }
-                // The innermost construct any attempt left open.
-                let start = |open: &Option<(Span, &str)>| open.map(|(span, _)| span.start);
-                if start(&failure.open) > start(&old.open) {
-                    old.open = failure.open;
-                }
-            }
-            _ => *kept = Some(failure),
-        }
-    }
-
-    /// The innermost construct the parser is inside of.
-    fn innermost(&self) -> Option<(Span, &'static str)> {
-        self.open.borrow().last().copied()
-    }
-}
-
 impl<'a> Token<'a> {
     /// Where the token is in its text.
     pub fn span(&self) -> Span {
@@ -732,12 +612,6 @@ impl<'a> UnbufferedTokenizer<'a> {
         self.overflow.take()
     }
 
-    /// A `$((` or a backquote ran into the end of the input since the last
-    /// call.
-    fn take_ran_out(&self) -> bool {
-        self.ran_out.take()
-    }
-
     /// The token starting here that can span lines: an arithmetic expansion or
     /// a backquoted command, and its length (§2.6.4, §2.6.3).
     fn multiline_token(&self, mode: Mode) -> Option<(TokenType, usize)> {
@@ -849,6 +723,10 @@ impl<'a> Tokenizer<'a> for UnbufferedTokenizer<'a> {
     fn word_continues(&self) {
         self.no_comment_at.set(Some(self.string_offset.get()));
     }
+
+    fn take_ran_out(&self) -> bool {
+        self.ran_out.take()
+    }
 }
 
 impl<'a> Iterator for UnbufferedTokenizer<'a> {
@@ -897,7 +775,6 @@ impl<'a> BufTokenizer<'a> {
         Self {
             state: RefCell::new(state),
             prev_state: RefCell::new(None),
-            trace: Rc::default(),
         }
     }
 
@@ -915,12 +792,8 @@ impl<'a> BufTokenizer<'a> {
             next: 0,
             inner_tokenizer: empty,
             here_lines: 0,
+            ran_out: false,
         })
-    }
-
-    /// Look for the aliases to substitute while parsing (`alias::substitute`).
-    pub fn set_aliases(&self, aliases: Aliases) {
-        *self.trace.aliases.borrow_mut() = Some(aliases);
     }
 
     /// Advances to the next line and stores it into a new
@@ -949,16 +822,13 @@ impl<'a> BufTokenizer<'a> {
     /// The next token of the current line; when it spans lines (an
     /// arithmetic expansion, a backquoted command) the tokenizer goes on at
     /// the line where it ends. Running into the end of the input inside one
-    /// counts as reaching the end.
+    /// is kept for `take_ran_out`.
     fn inner_token(&self, mode: Mode) -> Option<Token<'a>> {
         let mut state = self.state.borrow_mut();
 
         let token = state.inner_tokenizer.next_token_in(mode);
-        if state.inner_tokenizer.take_ran_out() {
-            // A `$((` or a backquote not closed before the end.
-            self.trace.reached_end.set(true);
-            self.note_failure_at_end();
-        }
+        // A `$((` or a backquote not closed before the end.
+        state.ran_out |= state.inner_tokenizer.take_ran_out();
 
         let overflow = state.inner_tokenizer.take_overflow();
         if overflow > 0 {
@@ -972,14 +842,8 @@ impl<'a> BufTokenizer<'a> {
     }
 
     pub fn prev(&self) -> Option<BufTokenizer<'a>> {
-        let state_ref = self.prev_state.borrow();
-        let state = state_ref.as_ref()?;
-
-        let tokenizer = BufTokenizer::new(state.clone());
-        Some(Self {
-            trace: Rc::clone(&self.trace),
-            ..tokenizer
-        })
+        let state = self.prev_state.borrow();
+        Some(BufTokenizer::new(state.as_ref()?.clone()))
     }
 }
 
@@ -1001,17 +865,6 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
             token = self.inner_token(mode);
         }
 
-        if matches!(&token, Some(t) if t.t_type == TokenType::Eof) {
-            self.trace.reached_end.set(true);
-            // Inside a quote or a `${...}` the end of the input is where more
-            // is needed. In `Normal` mode it may only be a look ahead (is the
-            // next token glued to a word?): the parser notes it when it
-            // expected something there.
-            if mode != Mode::Normal {
-                self.note_failure_at_end();
-            }
-        }
-
         token
     }
 
@@ -1024,55 +877,8 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
         self.state.borrow().inner_tokenizer.word_continues();
     }
 
-    fn alias_word(&self, word: &Token<'a>, command: bool) {
-        if let Some(aliases) = &*self.trace.aliases.borrow() {
-            aliases.word(word.value, word.start, command);
-        }
-    }
-
-    fn reached_end(&self) -> bool {
-        self.trace.reached_end.get()
-    }
-
-    fn note_bad_substitution(&self, at: Span) {
-        self.trace.bad_substitution.set(Some(at));
-    }
-
-    fn note_failure(&self, token: &Token<'a>, expected: Option<String>) {
-        let at_end = token.t_type == TokenType::Eof;
-        self.trace.fail(Failure {
-            span: Some(token.span()),
-            at_end,
-            text: token.value.to_string(),
-            expected: expected.into_iter().collect(),
-            open: at_end.then(|| self.trace.innermost()).flatten(),
-        });
-    }
-
-    fn note_failure_at_end(&self) {
-        self.trace.fail(Failure {
-            span: None,
-            at_end: true,
-            text: String::new(),
-            expected: Vec::new(),
-            open: self.trace.innermost(),
-        });
-    }
-
-    fn enter_construct(&self, at: Span, what: &'static str) {
-        self.trace.open.borrow_mut().push((at, what));
-    }
-
-    fn leave_construct(&self) {
-        self.trace.open.borrow_mut().pop();
-    }
-
-    fn failure(&self) -> Option<Failure> {
-        self.trace.failure.borrow().clone()
-    }
-
-    fn bad_substitution(&self) -> Option<Span> {
-        self.trace.bad_substitution.get()
+    fn take_ran_out(&self) -> bool {
+        std::mem::take(&mut self.state.borrow_mut().ran_out)
     }
 
     fn here_body(&self, delimiter: &str, strip_tabs: bool) -> Option<String> {
@@ -1103,11 +909,7 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
         let (end, used) = match end {
             Some(end) => (end, end + 1),
             None if state.lines.is_final() => (lines.len(), lines.len()),
-            None => {
-                self.trace.reached_end.set(true);
-                self.note_failure_at_end();
-                return None;
-            }
+            None => return None,
         };
 
         let body = lines[..end].iter().map(content).collect();

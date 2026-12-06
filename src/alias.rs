@@ -2,7 +2,7 @@
 //!
 //! The parser has to see the value of an alias as if it had been typed, and its
 //! AST borrows from the input, so the substitution is made on the text: parse
-//! the input with the aliases known to the tokenizer; where the parser meets a
+//! the input with the aliases known to the parser; where the parser meets a
 //! word that is subject to substitution it records it (`Aliases::word`, called
 //! by `cmd_name`, `cmd_word` and `cmd_suffix`) and the text is rewritten at that
 //! place; then the input is parsed again from the start, until no word is left to
@@ -26,8 +26,9 @@ use crate::{lines::Lines, source::OffsetMap, syntax::SyntaxTree, tokenizer::BufT
 /// themselves (the recursion guard), this only stops a pathological input.
 const LIMIT: usize = 10_000;
 
-/// A substitution of one input, as the parser sees it. Clones share the state:
-/// the tokenizer's clones, made to backtrack, all report to the same one.
+/// A substitution of one input, as the parser sees it (`SyntaxTree::with_aliases`):
+/// every attempt of the parser, also one it backtracked from, reports to it.
+/// Clones share the state.
 #[derive(Debug, Clone)]
 pub struct Aliases(Rc<RefCell<State>>);
 
@@ -184,9 +185,8 @@ pub fn substitute(
     for _ in 0..LIMIT {
         let pending = {
             let tokenizer = BufTokenizer::from_lines(Lines::new(&text).final_input(final_input));
-            tokenizer.set_aliases(aliases.clone());
             // The tree is not used: only what the parser met on its way.
-            let _ = SyntaxTree::parse(&tokenizer);
+            let _ = SyntaxTree::with_aliases(aliases.clone()).parse(&tokenizer);
             aliases.take()
         };
 

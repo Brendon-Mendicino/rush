@@ -1,8 +1,14 @@
-use std::{cell::RefCell, fmt, marker::PhantomData, vec};
+mod errors;
 
+use std::{cell::RefCell, fmt, vec};
+
+use crate::alias::Aliases;
 use crate::builtin::{self, Kind};
 use crate::source::{SourceId, Span, Spanned};
-use crate::tokenizer::{Failure, Mode, Token, TokenType, Tokenizer, UnbufferedTokenizer};
+use crate::tokenizer::{Mode, Token, TokenType, Tokenizer, UnbufferedTokenizer};
+
+pub use errors::Failure;
+use errors::ParseErrors;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenKind {
@@ -392,8 +398,17 @@ pub struct Arithmetic<'a> {
 // SyntaxTree
 // ---------------------------
 
-#[derive(Debug, Clone)]
-pub struct SyntaxTree {}
+/// The parser: each rule of the grammar is a method (`program`, `word`...),
+/// given the tokenizer to read from. It backtracks by cloning the tokenizer;
+/// what its attempts find out about the input is kept here, in the parser,
+/// so a tree is made for one parse.
+#[derive(Debug, Default)]
+pub struct SyntaxTree {
+    /// What went wrong, for the error of `parse`.
+    errors: ParseErrors,
+    /// The alias substitution this parse looks for (`alias::substitute`).
+    aliases: Option<Aliases>,
+}
 
 /// Why a program could not be parsed, and where: the furthest place an
 /// attempt failed (`Failure`), what the diagnostic marks.
@@ -409,14 +424,6 @@ pub enum ParseError {
     BadSubstitution(Option<Span>),
     /// Anything else the grammar can't match.
     Unexpected(Option<Box<Failure>>),
-}
-
-/// A construct the parser is inside of while this lives (an `if`, a quote):
-/// what an input that ends too early leaves open, for the diagnostic
-/// (`Tokenizer::enter_construct`).
-struct Opened<'t, 'a, T: Tokenizer<'a>> {
-    tok: &'t T,
-    marker: PhantomData<&'a ()>,
 }
 
 /// The reserved words (§2.4), named like the grammar's terminals (§2.10.2).
@@ -487,25 +494,6 @@ pub fn is_valid_name(name: &str) -> bool {
 
     chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
         && chars.all(|c| c.is_alphanumeric() || c == '_')
-}
-
-impl<'t, 'a, T: Tokenizer<'a>> Opened<'t, 'a, T> {
-    /// The parser enters `what`, opened at `at`. The trace is shared by the
-    /// clones, so the guard holds the caller's tokenizer, not the clone it
-    /// merges.
-    fn new(tok: &'t T, at: Span, what: &'static str) -> Self {
-        tok.enter_construct(at, what);
-        Self {
-            tok,
-            marker: PhantomData,
-        }
-    }
-}
-
-impl<'a, T: Tokenizer<'a>> Drop for Opened<'_, 'a, T> {
-    fn drop(&mut self) {
-        self.tok.leave_construct();
-    }
 }
 
 impl ReservedWord {
@@ -1159,6 +1147,18 @@ impl<'a> From<SequentialList<'a>> for AsyncList<'a> {
 }
 
 impl SyntaxTree {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A parser that notes the words to substitute with `aliases`.
+    pub fn with_aliases(aliases: Aliases) -> Self {
+        Self {
+            aliases: Some(aliases),
+            ..Self::default()
+        }
+    }
+
     /// Parse the whole input as a `program`, telling the three ways it can fail
     /// apart. Like dash (`parser.c`, which reads on while a command is open and
     /// complains of "end of file unexpected" at the real end) and bash (yacc
@@ -1168,27 +1168,27 @@ impl SyntaxTree {
     /// end would have went on with more input. A `${...}` malformed before the
     /// end is a bad substitution, which wins (dash reports it at once, without
     /// reading more).
-    pub fn parse<'a, T>(tok: &T) -> Result<ThisProgram<'a>, ParseError>
+    pub fn parse<'a, T>(&self, tok: &T) -> Result<ThisProgram<'a>, ParseError>
     where
         T: Tokenizer<'a>,
     {
-        if let Some(program) = Self::program(tok).filter(|_| tok.next_is_eof()) {
+        if let Some(program) = self.program(tok).filter(|_| self.next_is_eof(tok)) {
             return Ok(program);
         }
 
         // Where the program stopped is a failure too: the furthest one wins.
-        if let Some(token) = tok.peek() {
-            tok.note_failure(&token, None);
+        if let Some(token) = self.peek(tok) {
+            self.errors.note_failure(&token, None);
         }
-        if let Some(at) = tok.bad_substitution() {
+        if let Some(at) = self.errors.bad_substitution() {
             return Err(ParseError::BadSubstitution(Some(at)));
         }
 
         // More input can only help when the parse failed at the end: a token
         // that no attempt could take stays wrong whatever follows it
         // (`if a; then fi`, although an attempt peeked at the end after `fi`).
-        let failure = tok.failure().map(Box::new);
-        if tok.reached_end() && failure.as_ref().is_none_or(|failure| failure.at_end) {
+        let failure = self.errors.failure().map(Box::new);
+        if self.errors.reached_end() && failure.as_ref().is_none_or(|failure| failure.at_end) {
             Err(ParseError::Incomplete(failure))
         } else {
             Err(ParseError::Unexpected(failure))
@@ -1201,18 +1201,18 @@ impl SyntaxTree {
     /// cmd_substitution ::= ANDOPEN compound_list CLOSE_ROUND
     ///                    ;
     /// ```
-    pub fn cmdsub<'a, T>(tok: &T) -> Option<CmdSub<'a>>
+    pub fn cmdsub<'a, T>(&self, tok: &T) -> Option<CmdSub<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let and_open = sub_tok.next_if_type(TokenType::Andopen)?;
-        let _open = Opened::new(tok, and_open.span(), "`$(`");
+        let and_open = self.next_if_type(&sub_tok, TokenType::Andopen)?;
+        let _open = self.errors.enter(and_open.span(), "`$(`");
 
-        let compound_list = Self::compound_list(&sub_tok)?;
+        let compound_list = self.compound_list(&sub_tok)?;
 
-        let close_round = sub_tok.next_if_type(TokenType::CloseRound)?;
+        let close_round = self.next_if_type(&sub_tok, TokenType::CloseRound)?;
         // A `#` right after it is part of the word (`$(a)#b`).
         sub_tok.word_continues();
 
@@ -1228,17 +1228,18 @@ impl SyntaxTree {
     /// The arithmetic expansion of the `Arith` token, in the `mode` of its
     /// context. Not in the grammar: it is part of a word (§2.6.4). `None` when
     /// the expression holds a `${...}` or `$(...)` that is not well formed.
-    pub fn arithmetic<'a, T>(tok: &T, mode: Mode) -> Option<Arithmetic<'a>>
+    pub fn arithmetic<'a, T>(&self, tok: &T, mode: Mode) -> Option<Arithmetic<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
-        let token = sub_tok.next_if_type_in(mode, TokenType::Arith)?;
+        let token = self.next_if_type_in(&sub_tok, mode, TokenType::Arith)?;
 
         // Read again on its own, where it is in the text of the token.
         let body = &token.value[3..token.value.len() - 2];
         let body_tok = UnbufferedTokenizer::within(body, token.source, token.start + 3);
-        let parts = Self::here_body(&body_tok)?;
+        // A parse of its own: its end is not the end of the input.
+        let parts = SyntaxTree::new().here_body(&body_tok)?;
 
         tok.merge(sub_tok);
 
@@ -1252,22 +1253,22 @@ impl SyntaxTree {
     ///           | linebreak complete_commands linebreak
     ///           ;
     /// ```
-    pub fn program<'a, T>(tok: &T) -> Option<ThisProgram<'a>>
+    pub fn program<'a, T>(&self, tok: &T) -> Option<ThisProgram<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        Self::linebreak(&sub_tok);
+        self.linebreak(&sub_tok);
 
-        if sub_tok.next_is_eof() {
+        if self.next_is_eof(&sub_tok) {
             tok.merge(sub_tok);
             return Some(ThisProgram::default());
         }
 
-        let complete_commands = Self::complete_commands(&sub_tok)?;
+        let complete_commands = self.complete_commands(&sub_tok)?;
 
-        Self::linebreak(&sub_tok);
+        self.linebreak(&sub_tok);
 
         tok.merge(sub_tok);
 
@@ -1283,11 +1284,11 @@ impl SyntaxTree {
     ///                     | complete_commands newline_list complete_command
     ///                     ;
     /// ```
-    pub fn complete_commands<'a, T>(tok: &T) -> Option<CompleteCommands<'a>>
+    pub fn complete_commands<'a, T>(&self, tok: &T) -> Option<CompleteCommands<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let complete_command = Self::complete_command(tok)?;
+        let complete_command = self.complete_command(tok)?;
 
         let mut retval = CompleteCommands {
             commands: vec![complete_command],
@@ -1296,11 +1297,11 @@ impl SyntaxTree {
         loop {
             let sub_tok = tok.clone();
 
-            if !Self::newline_list(&sub_tok) {
+            if !self.newline_list(&sub_tok) {
                 break;
             }
 
-            let Some(complete_command) = Self::complete_command(&sub_tok) else {
+            let Some(complete_command) = self.complete_command(&sub_tok) else {
                 break;
             };
 
@@ -1319,15 +1320,15 @@ impl SyntaxTree {
     ///                    | list separator_op
     ///                    ;
     /// ```
-    pub fn complete_command<'a, T>(tok: &T) -> Option<List<'a>>
+    pub fn complete_command<'a, T>(&self, tok: &T) -> Option<List<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let list = Self::list(tok)?;
+        let list = self.list(tok)?;
 
         // Only a final `&` runs the last and-or list in the background; a `;`
         // ends it like a newline.
-        match Self::separator_op(tok) {
+        match self.separator_op(tok) {
             Some(sep) if sep.t_type == TokenType::Andper => Some(List::AsyncList(list.into())),
             _ => Some(List::SequentialList(list)),
         }
@@ -1340,11 +1341,11 @@ impl SyntaxTree {
     ///        | list separator_op and_or
     ///        ;
     /// ```
-    pub fn list<'a, T>(tok: &T) -> Option<SequentialList<'a>>
+    pub fn list<'a, T>(&self, tok: &T) -> Option<SequentialList<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let first_op_list = Self::and_or(tok)?;
+        let first_op_list = self.and_or(tok)?;
 
         let mut retval = SequentialList {
             left: None,
@@ -1356,11 +1357,11 @@ impl SyntaxTree {
             // sequence
             let sub_tok = tok.clone();
 
-            let Some(sep) = Self::separator_op(&sub_tok) else {
+            let Some(sep) = self.separator_op(&sub_tok) else {
                 break;
             };
 
-            let Some(next_op_list) = Self::and_or(&sub_tok) else {
+            let Some(next_op_list) = self.and_or(&sub_tok) else {
                 break;
             };
 
@@ -1392,11 +1393,11 @@ impl SyntaxTree {
     ///          | and_or OR_IF  linebreak pipeline
     ///          ;
     /// ```
-    pub fn and_or<'a, T>(tok: &T) -> Option<OpList<'a>>
+    pub fn and_or<'a, T>(&self, tok: &T) -> Option<OpList<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let pipeline = Self::pipeline(tok)?;
+        let pipeline = self.pipeline(tok)?;
 
         let mut retval = OpList::Pipeline(pipeline);
 
@@ -1406,7 +1407,7 @@ impl SyntaxTree {
             // tokenizer.
             let sub_tok = tok.clone();
 
-            let Some(next_token) = sub_tok.next_token() else {
+            let Some(next_token) = self.next_token(&sub_tok) else {
                 break;
             };
 
@@ -1415,11 +1416,11 @@ impl SyntaxTree {
                 break;
             }
 
-            Self::linebreak(&sub_tok);
+            self.linebreak(&sub_tok);
 
             // The next tokens must be a pipeline
             // TODO: do some error handling?
-            let Some(rhs_pipeline) = Self::pipeline(&sub_tok) else {
+            let Some(rhs_pipeline) = self.pipeline(&sub_tok) else {
                 break;
             };
 
@@ -1448,15 +1449,15 @@ impl SyntaxTree {
     ///            | Bang pipe_sequence
     ///            ;
     /// ```
-    pub fn pipeline<'a, T>(tok: &T) -> Option<Pipeline<'a>>
+    pub fn pipeline<'a, T>(&self, tok: &T) -> Option<Pipeline<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let has_bang = sub_tok.next_if_type(TokenType::Bang).is_some();
+        let has_bang = self.next_if_type(&sub_tok, TokenType::Bang).is_some();
 
-        let mut pipe_sequence = Self::pipe_sequence(&sub_tok)?;
+        let mut pipe_sequence = self.pipe_sequence(&sub_tok)?;
 
         pipe_sequence.negated = has_bang;
 
@@ -1472,11 +1473,11 @@ impl SyntaxTree {
     ///                 | pipe_sequence '|' linebreak command
     ///                 ;
     /// ```
-    pub fn pipe_sequence<'a, T>(tok: &T) -> Option<Pipeline<'a>>
+    pub fn pipe_sequence<'a, T>(&self, tok: &T) -> Option<Pipeline<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let first_command = Self::command(tok)?;
+        let first_command = self.command(tok)?;
 
         let mut retval = Pipeline {
             cmds: vec![first_command],
@@ -1489,14 +1490,14 @@ impl SyntaxTree {
             // sequence
             let sub_tok = tok.clone();
 
-            let Some(_pipe) = sub_tok.next_if_type(TokenType::Pipe) else {
+            let Some(_pipe) = self.next_if_type(&sub_tok, TokenType::Pipe) else {
                 break;
             };
 
-            Self::linebreak(&sub_tok);
+            self.linebreak(&sub_tok);
 
             // TODO: error handling
-            let Some(next_command) = Self::command(&sub_tok) else {
+            let Some(next_command) = self.command(&sub_tok) else {
                 break;
             };
 
@@ -1517,21 +1518,21 @@ impl SyntaxTree {
     ///           | function_definition
     ///           ;
     /// ```
-    pub fn command<'a, T>(tok: &T) -> Option<Command<'a>>
+    pub fn command<'a, T>(&self, tok: &T) -> Option<Command<'a>>
     where
         T: Tokenizer<'a>,
     {
         // Before the simple command: `f` of `f() { ...; }` is a command name.
-        if let Some(definition) = Self::function_definition(tok) {
+        if let Some(definition) = self.function_definition(tok) {
             return Some(Command::Function(definition));
         }
 
-        if let Some(simple_command) = Self::simple_command(tok) {
+        if let Some(simple_command) = self.simple_command(tok) {
             return Some(simple_command);
         }
 
-        if let Some(command) = Self::compound_command(tok) {
-            let redirections = Self::redirect_list(tok).unwrap_or_default();
+        if let Some(command) = self.compound_command(tok) {
+            let redirections = self.redirect_list(tok).unwrap_or_default();
 
             return Some(Command::Compound {
                 command,
@@ -1554,35 +1555,35 @@ impl SyntaxTree {
     ///                    | until_clause
     ///                    ;
     /// ```
-    pub fn compound_command<'a, T>(tok: &T) -> Option<CompoundCommand<'a>>
+    pub fn compound_command<'a, T>(&self, tok: &T) -> Option<CompoundCommand<'a>>
     where
         T: Tokenizer<'a>,
     {
-        if let Some(group) = Self::brace_group(tok) {
+        if let Some(group) = self.brace_group(tok) {
             return Some(CompoundCommand::BraceGroup(group));
         }
 
-        if let Some(subshell) = Self::subshell(tok) {
+        if let Some(subshell) = self.subshell(tok) {
             return Some(CompoundCommand::Subshell(subshell));
         }
 
-        if let Some(clause) = Self::for_clause(tok) {
+        if let Some(clause) = self.for_clause(tok) {
             return Some(CompoundCommand::For(clause));
         }
 
-        if let Some(clause) = Self::case_clause(tok) {
+        if let Some(clause) = self.case_clause(tok) {
             return Some(CompoundCommand::Case(clause));
         }
 
-        if let Some(clause) = Self::if_clause(tok) {
+        if let Some(clause) = self.if_clause(tok) {
             return Some(CompoundCommand::If(clause));
         }
 
-        if let Some(clause) = Self::while_clause(tok) {
+        if let Some(clause) = self.while_clause(tok) {
             return Some(CompoundCommand::While(clause));
         }
 
-        Self::until_clause(tok).map(CompoundCommand::Until)
+        self.until_clause(tok).map(CompoundCommand::Until)
     }
 
     /// BNF:
@@ -1591,18 +1592,18 @@ impl SyntaxTree {
     /// subshell ::= '(' compound_list ')'
     ///            ;
     /// ```
-    pub fn subshell<'a, T>(tok: &T) -> Option<Subshell<'a>>
+    pub fn subshell<'a, T>(&self, tok: &T) -> Option<Subshell<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let open_round = sub_tok.next_if_type(TokenType::OpenRound)?;
-        let _open = Opened::new(tok, open_round.span(), "`(`");
+        let open_round = self.next_if_type(&sub_tok, TokenType::OpenRound)?;
+        let _open = self.errors.enter(open_round.span(), "`(`");
 
-        let compound_list = Self::compound_list(&sub_tok)?;
+        let compound_list = self.compound_list(&sub_tok)?;
 
-        let close_round = sub_tok.next_if_type(TokenType::CloseRound)?;
+        let close_round = self.next_if_type(&sub_tok, TokenType::CloseRound)?;
 
         tok.merge(sub_tok);
 
@@ -1620,17 +1621,17 @@ impl SyntaxTree {
     ///                 | linebreak term separator
     ///                 ;
     /// ```
-    pub fn compound_list<'a, T>(tok: &T) -> Option<List<'a>>
+    pub fn compound_list<'a, T>(&self, tok: &T) -> Option<List<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        Self::linebreak(&sub_tok);
+        self.linebreak(&sub_tok);
 
-        let term = Self::term(&sub_tok)?;
+        let term = self.term(&sub_tok)?;
 
-        if let Some(sep) = Self::separator(&sub_tok)
+        if let Some(sep) = self.separator(&sub_tok)
             && sep.t_type == TokenType::Andper
         {
             tok.merge(sub_tok);
@@ -1650,11 +1651,11 @@ impl SyntaxTree {
     ///        |                and_or
     ///        ;
     /// ```
-    pub fn term<'a, T>(tok: &T) -> Option<SequentialList<'a>>
+    pub fn term<'a, T>(&self, tok: &T) -> Option<SequentialList<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let and_or = Self::and_or(tok)?;
+        let and_or = self.and_or(tok)?;
 
         let mut retval = SequentialList {
             left: None,
@@ -1667,11 +1668,11 @@ impl SyntaxTree {
 
             // If the next token is not what we expect don't advance the tokenizer
             // sequence
-            let Some(sep) = Self::separator(&sub_tok) else {
+            let Some(sep) = self.separator(&sub_tok) else {
                 break;
             };
 
-            let Some(next_op_list) = Self::and_or(&sub_tok) else {
+            let Some(next_op_list) = self.and_or(&sub_tok) else {
                 break;
             };
 
@@ -1704,32 +1705,32 @@ impl SyntaxTree {
     ///              | For name linebreak in wordlist sequential_sep do_group
     ///              ;
     /// ```
-    pub fn for_clause<'a, T>(tok: &T) -> Option<ForClause<'a>>
+    pub fn for_clause<'a, T>(&self, tok: &T) -> Option<ForClause<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let at = Self::reserved_word(&sub_tok, ReservedWord::For)?;
-        let _open = Opened::new(tok, at, "`for`");
-        let name = Self::name(&sub_tok)?;
+        let at = self.reserved_word(&sub_tok, ReservedWord::For)?;
+        let _open = self.errors.enter(at, "`for`");
+        let name = self.name(&sub_tok)?;
 
         // `linebreak in` only when an `in` follows: otherwise the newlines are
         // the `sequential_sep` of `for x <newline> do`.
         let in_tok = sub_tok.clone();
-        Self::linebreak(&in_tok);
-        let wordlist = if Self::r#in(&in_tok).is_some() {
+        self.linebreak(&in_tok);
+        let wordlist = if self.r#in(&in_tok).is_some() {
             sub_tok.merge(in_tok);
-            let words = Self::wordlist(&sub_tok);
-            Self::sequential_sep(&sub_tok)?;
+            let words = self.wordlist(&sub_tok);
+            self.sequential_sep(&sub_tok)?;
             Some(words)
         } else {
             // Optional: `for x do`.
-            Self::sequential_sep(&sub_tok);
+            self.sequential_sep(&sub_tok);
             None
         };
 
-        let body = Self::do_group(&sub_tok)?;
+        let body = self.do_group(&sub_tok)?;
 
         tok.merge(sub_tok);
 
@@ -1750,13 +1751,13 @@ impl SyntaxTree {
     /// Rule 5: the word must be a valid name, unquoted (`for 1x` and `for 'x'`
     /// are syntax errors, like in dash). A reserved word is one too
     /// (`for do in a`).
-    pub fn name<'a, T>(tok: &T) -> Option<&'a str>
+    pub fn name<'a, T>(&self, tok: &T) -> Option<&'a str>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let word = Self::word(&sub_tok)?;
+        let word = self.word(&sub_tok)?;
         let name = unquoted_literal(&word).filter(|name| is_valid_name(name))?;
 
         tok.merge(sub_tok);
@@ -1770,11 +1771,11 @@ impl SyntaxTree {
     /// in ::= In                                       Apply rule 6
     ///      ;
     /// ```
-    pub fn r#in<'a, T>(tok: &T) -> Option<()>
+    pub fn r#in<'a, T>(&self, tok: &T) -> Option<()>
     where
         T: Tokenizer<'a>,
     {
-        Self::reserved_word(tok, ReservedWord::In).map(drop)
+        self.reserved_word(tok, ReservedWord::In).map(drop)
     }
 
     /// BNF:
@@ -1787,12 +1788,12 @@ impl SyntaxTree {
     ///
     /// Empty when there is no word: the caller tells `in` alone apart. Reserved
     /// words are words here (`for x in in do`).
-    pub fn wordlist<'a, T>(tok: &T) -> Vec<Word<'a>>
+    pub fn wordlist<'a, T>(&self, tok: &T) -> Vec<Word<'a>>
     where
         T: Tokenizer<'a>,
     {
         let mut words = Vec::new();
-        while let Some(word) = Self::word(tok) {
+        while let Some(word) = self.word(tok) {
             words.push(word);
         }
 
@@ -1807,20 +1808,20 @@ impl SyntaxTree {
     ///               | Case WORD linebreak in linebreak              Esac
     ///               ;
     /// ```
-    pub fn case_clause<'a, T>(tok: &T) -> Option<CaseClause<'a>>
+    pub fn case_clause<'a, T>(&self, tok: &T) -> Option<CaseClause<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let at = Self::reserved_word(&sub_tok, ReservedWord::Case)?;
-        let _open = Opened::new(tok, at, "`case`");
-        let word = Self::word(&sub_tok)?;
-        Self::linebreak(&sub_tok);
-        Self::r#in(&sub_tok)?;
-        Self::linebreak(&sub_tok);
-        let items = Self::case_list_ns(&sub_tok);
-        Self::reserved_word(&sub_tok, ReservedWord::Esac)?;
+        let at = self.reserved_word(&sub_tok, ReservedWord::Case)?;
+        let _open = self.errors.enter(at, "`case`");
+        let word = self.word(&sub_tok)?;
+        self.linebreak(&sub_tok);
+        self.r#in(&sub_tok)?;
+        self.linebreak(&sub_tok);
+        let items = self.case_list_ns(&sub_tok);
+        self.reserved_word(&sub_tok, ReservedWord::Esac)?;
 
         tok.merge(sub_tok);
 
@@ -1840,12 +1841,12 @@ impl SyntaxTree {
     /// (`case_list`, `case_list_ns` and no item). Every item is parsed once:
     /// trying the alternatives one by one would parse them again, twice at
     /// each level of nesting.
-    pub fn case_list_ns<'a, T>(tok: &T) -> Vec<CaseItem<'a>>
+    pub fn case_list_ns<'a, T>(&self, tok: &T) -> Vec<CaseItem<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let mut items = Self::case_list(tok);
-        items.extend(Self::case_item_ns(tok));
+        let mut items = self.case_list(tok);
+        items.extend(self.case_item_ns(tok));
 
         items
     }
@@ -1859,12 +1860,12 @@ impl SyntaxTree {
     /// ```
     ///
     /// Empty when there is no item: the caller tells the alternatives apart.
-    pub fn case_list<'a, T>(tok: &T) -> Vec<CaseItem<'a>>
+    pub fn case_list<'a, T>(&self, tok: &T) -> Vec<CaseItem<'a>>
     where
         T: Tokenizer<'a>,
     {
         let mut items = Vec::new();
-        while let Some(item) = Self::case_item(tok) {
+        while let Some(item) = self.case_item(tok) {
             items.push(item);
         }
 
@@ -1884,23 +1885,27 @@ impl SyntaxTree {
     /// Rule 4 is applied here: without the `(`, a word `esac` ends the case
     /// instead of starting an item. After `(` it is a pattern, like in dash
     /// and bash (`case esac in (esac)`).
-    pub fn case_item_ns<'a, T>(tok: &T) -> Option<CaseItem<'a>>
+    pub fn case_item_ns<'a, T>(&self, tok: &T) -> Option<CaseItem<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let paren = sub_tok.next_if_type(TokenType::OpenRound).is_some();
-        if !paren && Self::reserved_word(&sub_tok.clone(), ReservedWord::Esac).is_some() {
+        let paren = self.next_if_type(&sub_tok, TokenType::OpenRound).is_some();
+        if !paren
+            && self
+                .reserved_word(&sub_tok.clone(), ReservedWord::Esac)
+                .is_some()
+        {
             return None;
         }
 
-        let patterns = Self::pattern(&sub_tok)?;
-        sub_tok.next_if_type(TokenType::CloseRound)?;
+        let patterns = self.pattern(&sub_tok)?;
+        self.next_if_type(&sub_tok, TokenType::CloseRound)?;
 
-        let body = Self::compound_list(&sub_tok);
+        let body = self.compound_list(&sub_tok);
         if body.is_none() {
-            Self::linebreak(&sub_tok);
+            self.linebreak(&sub_tok);
         }
 
         tok.merge(sub_tok);
@@ -1917,15 +1922,15 @@ impl SyntaxTree {
     ///             | '(' pattern ')' compound_list DSEMI linebreak
     ///             ;
     /// ```
-    pub fn case_item<'a, T>(tok: &T) -> Option<CaseItem<'a>>
+    pub fn case_item<'a, T>(&self, tok: &T) -> Option<CaseItem<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let item = Self::case_item_ns(&sub_tok)?;
-        sub_tok.next_if_type(TokenType::Dsemi)?;
-        Self::linebreak(&sub_tok);
+        let item = self.case_item_ns(&sub_tok)?;
+        self.next_if_type(&sub_tok, TokenType::Dsemi)?;
+        self.linebreak(&sub_tok);
 
         tok.merge(sub_tok);
 
@@ -1941,19 +1946,19 @@ impl SyntaxTree {
     /// ```
     ///
     /// Rule 4 is applied by `case_item_ns`, which knows about the `(`.
-    pub fn pattern<'a, T>(tok: &T) -> Option<Vec<Word<'a>>>
+    pub fn pattern<'a, T>(&self, tok: &T) -> Option<Vec<Word<'a>>>
     where
         T: Tokenizer<'a>,
     {
-        let mut patterns = vec![Self::word(tok)?];
+        let mut patterns = vec![self.word(tok)?];
 
         loop {
             let sub_tok = tok.clone();
 
-            if sub_tok.next_if_type(TokenType::Pipe).is_none() {
+            if self.next_if_type(&sub_tok, TokenType::Pipe).is_none() {
                 break;
             }
-            let Some(pattern) = Self::word(&sub_tok) else {
+            let Some(pattern) = self.word(&sub_tok) else {
                 break;
             };
 
@@ -1971,19 +1976,19 @@ impl SyntaxTree {
     ///             | If compound_list Then compound_list           Fi
     ///             ;
     /// ```
-    pub fn if_clause<'a, T>(tok: &T) -> Option<IfClause<'a>>
+    pub fn if_clause<'a, T>(&self, tok: &T) -> Option<IfClause<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let at = Self::reserved_word(&sub_tok, ReservedWord::If)?;
-        let _open = Opened::new(tok, at, "`if`");
-        let condition = Self::compound_list(&sub_tok)?;
-        Self::reserved_word(&sub_tok, ReservedWord::Then)?;
-        let body = Self::compound_list(&sub_tok)?;
-        let else_part = Self::else_part(&sub_tok).map(Box::new);
-        Self::reserved_word(&sub_tok, ReservedWord::Fi)?;
+        let at = self.reserved_word(&sub_tok, ReservedWord::If)?;
+        let _open = self.errors.enter(at, "`if`");
+        let condition = self.compound_list(&sub_tok)?;
+        self.reserved_word(&sub_tok, ReservedWord::Then)?;
+        let body = self.compound_list(&sub_tok)?;
+        let else_part = self.else_part(&sub_tok).map(Box::new);
+        self.reserved_word(&sub_tok, ReservedWord::Fi)?;
 
         tok.merge(sub_tok);
 
@@ -2002,17 +2007,17 @@ impl SyntaxTree {
     ///             | Else compound_list
     ///             ;
     /// ```
-    pub fn else_part<'a, T>(tok: &T) -> Option<ElsePart<'a>>
+    pub fn else_part<'a, T>(&self, tok: &T) -> Option<ElsePart<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let else_part = if Self::reserved_word(&sub_tok, ReservedWord::Elif).is_some() {
-            let condition = Self::compound_list(&sub_tok)?;
-            Self::reserved_word(&sub_tok, ReservedWord::Then)?;
-            let body = Self::compound_list(&sub_tok)?;
-            let else_part = Self::else_part(&sub_tok).map(Box::new);
+        let else_part = if self.reserved_word(&sub_tok, ReservedWord::Elif).is_some() {
+            let condition = self.compound_list(&sub_tok)?;
+            self.reserved_word(&sub_tok, ReservedWord::Then)?;
+            let body = self.compound_list(&sub_tok)?;
+            let else_part = self.else_part(&sub_tok).map(Box::new);
 
             ElsePart::Elif(ElifClause {
                 condition,
@@ -2020,8 +2025,8 @@ impl SyntaxTree {
                 else_part,
             })
         } else {
-            Self::reserved_word(&sub_tok, ReservedWord::Else)?;
-            let body = Self::compound_list(&sub_tok)?;
+            self.reserved_word(&sub_tok, ReservedWord::Else)?;
+            let body = self.compound_list(&sub_tok)?;
 
             ElsePart::Else(ElseClause { body })
         };
@@ -2037,16 +2042,16 @@ impl SyntaxTree {
     /// while_clause ::= While compound_list do_group
     ///                ;
     /// ```
-    pub fn while_clause<'a, T>(tok: &T) -> Option<WhileClause<'a>>
+    pub fn while_clause<'a, T>(&self, tok: &T) -> Option<WhileClause<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let at = Self::reserved_word(&sub_tok, ReservedWord::While)?;
-        let _open = Opened::new(tok, at, "`while`");
-        let condition = Self::compound_list(&sub_tok)?;
-        let body = Self::do_group(&sub_tok)?;
+        let at = self.reserved_word(&sub_tok, ReservedWord::While)?;
+        let _open = self.errors.enter(at, "`while`");
+        let condition = self.compound_list(&sub_tok)?;
+        let body = self.do_group(&sub_tok)?;
 
         tok.merge(sub_tok);
 
@@ -2059,16 +2064,16 @@ impl SyntaxTree {
     /// until_clause ::= Until compound_list do_group
     ///                ;
     /// ```
-    pub fn until_clause<'a, T>(tok: &T) -> Option<UntilClause<'a>>
+    pub fn until_clause<'a, T>(&self, tok: &T) -> Option<UntilClause<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let at = Self::reserved_word(&sub_tok, ReservedWord::Until)?;
-        let _open = Opened::new(tok, at, "`until`");
-        let condition = Self::compound_list(&sub_tok)?;
-        let body = Self::do_group(&sub_tok)?;
+        let at = self.reserved_word(&sub_tok, ReservedWord::Until)?;
+        let _open = self.errors.enter(at, "`until`");
+        let condition = self.compound_list(&sub_tok)?;
+        let body = self.do_group(&sub_tok)?;
 
         tok.merge(sub_tok);
 
@@ -2081,17 +2086,17 @@ impl SyntaxTree {
     /// function_definition ::= fname '(' ')' linebreak function_body
     ///                       ;
     /// ```
-    pub fn function_definition<'a, T>(tok: &T) -> Option<FunctionDefinition<'a>>
+    pub fn function_definition<'a, T>(&self, tok: &T) -> Option<FunctionDefinition<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let name = Self::fname(&sub_tok)?;
-        sub_tok.next_if_type(TokenType::OpenRound)?;
-        sub_tok.next_if_type(TokenType::CloseRound)?;
-        Self::linebreak(&sub_tok);
-        let (body, redirections) = Self::function_body(&sub_tok)?;
+        let name = self.fname(&sub_tok)?;
+        self.next_if_type(&sub_tok, TokenType::OpenRound)?;
+        self.next_if_type(&sub_tok, TokenType::CloseRound)?;
+        self.linebreak(&sub_tok);
+        let (body, redirections) = self.function_body(&sub_tok)?;
 
         tok.merge(sub_tok);
 
@@ -2109,12 +2114,12 @@ impl SyntaxTree {
     ///                 | compound_command redirect_list    Apply rule 9
     ///                 ;
     /// ```
-    pub fn function_body<'a, T>(tok: &T) -> Option<(CompoundCommand<'a>, Vec<Redirect<'a>>)>
+    pub fn function_body<'a, T>(&self, tok: &T) -> Option<(CompoundCommand<'a>, Vec<Redirect<'a>>)>
     where
         T: Tokenizer<'a>,
     {
-        let body = Self::compound_command(tok)?;
-        let redirections = Self::redirect_list(tok).unwrap_or_default();
+        let body = self.compound_command(tok)?;
+        let redirections = self.redirect_list(tok).unwrap_or_default();
 
         Some((body, redirections))
     }
@@ -2130,13 +2135,13 @@ impl SyntaxTree {
     /// (`Bad function name`, a syntax error) the name of a special built-in is
     /// refused too: bash accepts it, but the built-in would be called anyway
     /// (§2.9.1 looks it up before the functions).
-    pub fn fname<'a, T>(tok: &T) -> Option<&'a str>
+    pub fn fname<'a, T>(&self, tok: &T) -> Option<&'a str>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let word = Self::word(&sub_tok)?;
+        let word = self.word(&sub_tok)?;
         let name = unquoted_literal(&word)
             .filter(|name| is_valid_name(name) && ReservedWord::parse(name).is_none())
             .filter(|name| !builtin::find(name).is_some_and(|def| def.kind == Kind::Special))?;
@@ -2152,16 +2157,16 @@ impl SyntaxTree {
     /// brace_group ::= Lbrace compound_list Rbrace
     ///               ;
     /// ```
-    pub fn brace_group<'a, T>(tok: &T) -> Option<BraceGroup<'a>>
+    pub fn brace_group<'a, T>(&self, tok: &T) -> Option<BraceGroup<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let at = Self::reserved_word(&sub_tok, ReservedWord::Lbrace)?;
-        let _open = Opened::new(tok, at, "`{`");
-        let list = Self::compound_list(&sub_tok)?;
-        Self::reserved_word(&sub_tok, ReservedWord::Rbrace)?;
+        let at = self.reserved_word(&sub_tok, ReservedWord::Lbrace)?;
+        let _open = self.errors.enter(at, "`{`");
+        let list = self.compound_list(&sub_tok)?;
+        self.reserved_word(&sub_tok, ReservedWord::Rbrace)?;
 
         tok.merge(sub_tok);
 
@@ -2176,16 +2181,16 @@ impl SyntaxTree {
     /// do_group ::= Do compound_list Done              Apply rule 6
     ///            ;
     /// ```
-    pub fn do_group<'a, T>(tok: &T) -> Option<List<'a>>
+    pub fn do_group<'a, T>(&self, tok: &T) -> Option<List<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let at = Self::reserved_word(&sub_tok, ReservedWord::Do)?;
-        let _open = Opened::new(tok, at, "`do`");
-        let body = Self::compound_list(&sub_tok)?;
-        Self::reserved_word(&sub_tok, ReservedWord::Done)?;
+        let at = self.reserved_word(&sub_tok, ReservedWord::Do)?;
+        let _open = self.errors.enter(at, "`do`");
+        let body = self.compound_list(&sub_tok)?;
+        self.reserved_word(&sub_tok, ReservedWord::Done)?;
 
         tok.merge(sub_tok);
 
@@ -2202,15 +2207,15 @@ impl SyntaxTree {
     ///                  | cmd_name
     ///                  ;
     /// ```
-    pub fn simple_command<'a, T>(tok: &T) -> Option<Command<'a>>
+    pub fn simple_command<'a, T>(&self, tok: &T) -> Option<Command<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let cmd_prefix = Self::cmd_prefix(tok);
+        let cmd_prefix = self.cmd_prefix(tok);
         if !cmd_prefix.is_empty() {
-            let cmd_word = Self::cmd_word(tok);
+            let cmd_word = self.cmd_word(tok);
             let cmd_suffix = if cmd_word.is_some() {
-                Self::cmd_suffix(tok)
+                self.cmd_suffix(tok)
             } else {
                 vec![]
             };
@@ -2248,8 +2253,8 @@ impl SyntaxTree {
             };
         }
 
-        if let Some(cmd_name) = Self::cmd_name(tok) {
-            let cmd_suffix = Self::cmd_suffix(tok);
+        if let Some(cmd_name) = self.cmd_name(tok) {
+            let cmd_suffix = self.cmd_suffix(tok);
 
             let mut args = Vec::with_capacity(16);
             let mut redirections = Vec::with_capacity(16);
@@ -2278,7 +2283,7 @@ impl SyntaxTree {
     /// cmd_name       ::= WORD                       Apply rule 7a
     ///                  ;
     /// ```
-    pub fn cmd_name<'a, T>(tok: &T) -> Option<Word<'a>>
+    pub fn cmd_name<'a, T>(&self, tok: &T) -> Option<Word<'a>>
     where
         T: Tokenizer<'a>,
     {
@@ -2287,17 +2292,18 @@ impl SyntaxTree {
         // Rule 7a (and 1): a reserved word where a command starts is not a
         // WORD, so `then` ends the condition of an `if`. After a prefix it is
         // (rule 7b, `cmd_word`): `X=1 if` runs a command named `if`.
-        let first = sub_tok.peek();
-        let Some(word) = Self::word(&sub_tok).filter(|word| reserved(word).is_none()) else {
+        let first = self.peek(&sub_tok);
+        let Some(word) = self.word(&sub_tok).filter(|word| reserved(word).is_none()) else {
             if let Some(first) = &first {
-                tok.note_failure(first, Some("a command".to_string()));
+                self.errors
+                    .note_failure(first, Some("a command".to_string()));
             }
             return None;
         };
         // §2.3.1: a command name that is an alias is replaced (`alias::substitute`
         // rewrites the text and parses again).
         if let Some(name) = unquoted_literal_token(&word) {
-            sub_tok.alias_word(name, true);
+            self.alias_word(name, true);
         }
 
         tok.merge(sub_tok);
@@ -2311,15 +2317,15 @@ impl SyntaxTree {
     /// cmd_word       ::= WORD                       Apply rule 7b
     ///                  ;
     /// ```
-    pub fn cmd_word<'a, T>(tok: &T) -> Option<Word<'a>>
+    pub fn cmd_word<'a, T>(&self, tok: &T) -> Option<Word<'a>>
     where
         T: Tokenizer<'a>,
     {
         // TODO: apply rule 7b
-        let word = Self::word(tok)?;
+        let word = self.word(tok)?;
         // Like dash and bash, an alias after the assignments is substituted.
         if let Some(name) = unquoted_literal_token(&word) {
-            tok.alias_word(name, true);
+            self.alias_word(name, true);
         }
         Some(word)
     }
@@ -2331,19 +2337,19 @@ impl SyntaxTree {
     ///                  | cmd_prefix ASSIGNMENT_WORD
     ///                  ;
     /// ```
-    pub fn cmd_prefix<'a, T>(tok: &T) -> Vec<CmdPre<'a>>
+    pub fn cmd_prefix<'a, T>(&self, tok: &T) -> Vec<CmdPre<'a>>
     where
         T: Tokenizer<'a>,
     {
         let mut prefixes = Vec::with_capacity(16);
 
         loop {
-            if let Some(word) = Self::assignment_word(tok) {
+            if let Some(word) = self.assignment_word(tok) {
                 prefixes.push(CmdPre::AssignmentWord(word));
                 continue;
             }
 
-            if let Some(redirect) = Self::io_redirect(tok) {
+            if let Some(redirect) = self.io_redirect(tok) {
                 prefixes.push(CmdPre::Redirect(redirect));
                 continue;
             }
@@ -2363,23 +2369,23 @@ impl SyntaxTree {
     ///                  | cmd_suffix WORD
     ///                  ;
     /// ```
-    pub fn cmd_suffix<'a, T>(tok: &T) -> Vec<CmdSuf<'a>>
+    pub fn cmd_suffix<'a, T>(&self, tok: &T) -> Vec<CmdSuf<'a>>
     where
         T: Tokenizer<'a>,
     {
         let mut suffixes = Vec::with_capacity(16);
 
         loop {
-            if let Some(word) = Self::word(tok) {
+            if let Some(word) = self.word(tok) {
                 // Only after an alias whose value ends in a blank.
                 if let Some(name) = unquoted_literal_token(&word) {
-                    tok.alias_word(name, false);
+                    self.alias_word(name, false);
                 }
                 suffixes.push(CmdSuf::Word(word));
                 continue;
             }
 
-            if let Some(redirect) = Self::io_redirect(tok) {
+            if let Some(redirect) = self.io_redirect(tok) {
                 suffixes.push(CmdSuf::Redirect(redirect));
                 continue;
             }
@@ -2397,15 +2403,15 @@ impl SyntaxTree {
     ///                 | redirect_list io_redirect
     ///                 ;
     /// ```
-    pub fn redirect_list<'a, T>(tok: &T) -> Option<Vec<Redirect<'a>>>
+    pub fn redirect_list<'a, T>(&self, tok: &T) -> Option<Vec<Redirect<'a>>>
     where
         T: Tokenizer<'a>,
     {
-        let first_rediret = Self::io_redirect(tok)?;
+        let first_rediret = self.io_redirect(tok)?;
 
         let mut redirects = vec![first_rediret];
 
-        while let Some(next_redirect) = Self::io_redirect(tok) {
+        while let Some(next_redirect) = self.io_redirect(tok) {
             redirects.push(next_redirect);
         }
 
@@ -2421,13 +2427,13 @@ impl SyntaxTree {
     ///               | IO_NUMBER io_here
     ///               ;
     /// ```
-    pub fn io_redirect<'a, T>(tok: &T) -> Option<Redirect<'a>>
+    pub fn io_redirect<'a, T>(&self, tok: &T) -> Option<Redirect<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let io_number = sub_tok.next_if_type(TokenType::IoNumber);
+        let io_number = self.next_if_type(&sub_tok, TokenType::IoNumber);
 
         let new_redirect_fd = io_number.map(|io| {
             io.value
@@ -2435,7 +2441,7 @@ impl SyntaxTree {
                 .expect("Parsed number shoud be a... number")
         });
 
-        let mut redirect = Self::io_file(&sub_tok).or_else(|| Self::io_here(&sub_tok))?;
+        let mut redirect = self.io_file(&sub_tok).or_else(|| self.io_here(&sub_tok))?;
 
         // Replace fd if io_number is present
         if let Some(new_redirect_fd) = new_redirect_fd {
@@ -2463,13 +2469,13 @@ impl SyntaxTree {
     ///           | CLOBBER   filename
     ///           ;
     /// ```
-    pub fn io_file<'a, T>(tok: &T) -> Option<Redirect<'a>>
+    pub fn io_file<'a, T>(&self, tok: &T) -> Option<Redirect<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let redirect_token = sub_tok.next_token()?;
+        let redirect_token = self.next_token(&sub_tok)?;
         // Not before the filename is read: any other token (a quote, say) would
         // make this attempt read a word after it, maybe to the end of the input,
         // and a plain syntax error would look incomplete.
@@ -2487,7 +2493,7 @@ impl SyntaxTree {
         }
 
         // TODO: error handling
-        let filename = Self::filename(&sub_tok)?;
+        let filename = self.filename(&sub_tok)?;
 
         let redirect = match redirect_token.t_type {
             TokenType::Less => Redirect::FileRedirect(FileRedirect {
@@ -2543,11 +2549,11 @@ impl SyntaxTree {
     /// filename ::= WORD                           Apply rule 2
     ///            ;
     /// ```
-    pub fn filename<'a, T>(tok: &T) -> Option<Word<'a>>
+    pub fn filename<'a, T>(&self, tok: &T) -> Option<Word<'a>>
     where
         T: Tokenizer<'a>,
     {
-        Self::word(tok)
+        self.word(tok)
     }
 
     /// A here-document (§2.7.4). The body is read at once, from the lines after
@@ -2563,22 +2569,28 @@ impl SyntaxTree {
     ///           | DLESSDASH here_end
     ///           ;
     /// ```
-    pub fn io_here<'a, T>(tok: &T) -> Option<Redirect<'a>>
+    pub fn io_here<'a, T>(&self, tok: &T) -> Option<Redirect<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let operator = sub_tok.next_token()?;
+        let operator = self.next_token(&sub_tok)?;
         let strip_tabs = match operator.t_type {
             TokenType::Dless => false,
             TokenType::Dlessdash => true,
             _ => return None,
         };
-        let word = Self::here_end(&sub_tok)?;
-        let _open = Opened::new(tok, operator.span().to(word.span()?), "here-document");
+        let word = self.here_end(&sub_tok)?;
+        let _open = self
+            .errors
+            .enter(operator.span().to(word.span()?), "here-document");
         let (delimiter, quoted) = here_delimiter(&word);
-        let body = sub_tok.here_body(&delimiter, strip_tabs)?;
+        let Some(body) = sub_tok.here_body(&delimiter, strip_tabs) else {
+            // The delimiter line is not there (yet).
+            self.errors.needs_more();
+            return None;
+        };
 
         tok.merge(sub_tok);
 
@@ -2598,11 +2610,11 @@ impl SyntaxTree {
     /// here_end ::= WORD                               Apply rule 3
     ///            ;
     /// ```
-    pub fn here_end<'a, T>(tok: &T) -> Option<Word<'a>>
+    pub fn here_end<'a, T>(&self, tok: &T) -> Option<Word<'a>>
     where
         T: Tokenizer<'a>,
     {
-        Self::word(tok)
+        self.word(tok)
     }
 
     /// The parts of the body of a here-document without a quoted delimiter
@@ -2610,7 +2622,7 @@ impl SyntaxTree {
     /// input: text (`\` escapes only `$`, a backquote, `\` and a newline),
     /// parameter expansions and command substitutions. `None` for a `${...}`
     /// or `$(...)` that is not well formed.
-    pub fn here_body<'a, T>(tok: &T) -> Option<Vec<WordPart<'a>>>
+    pub fn here_body<'a, T>(&self, tok: &T) -> Option<Vec<WordPart<'a>>>
     where
         T: Tokenizer<'a>,
     {
@@ -2618,21 +2630,23 @@ impl SyntaxTree {
         let mut parts = Vec::new();
 
         loop {
-            let token = sub_tok.peek_in(Mode::Heredoc)?;
+            let token = self.peek_in(&sub_tok, Mode::Heredoc)?;
             let part = match token.t_type {
                 TokenType::Eof => {
                     tok.merge(sub_tok);
                     return Some(parts);
                 }
-                TokenType::HereText => WordPart::Literal(sub_tok.next_token_in(Mode::Heredoc)?),
+                TokenType::HereText => {
+                    WordPart::Literal(self.next_token_in(&sub_tok, Mode::Heredoc)?)
+                }
                 TokenType::Param | TokenType::ParamOpen => {
-                    WordPart::Param(Self::param_expansion(&sub_tok, Mode::Heredoc)?)
+                    WordPart::Param(self.param_expansion(&sub_tok, Mode::Heredoc)?)
                 }
                 TokenType::Backquoted => {
-                    WordPart::Backquoted(sub_tok.next_token_in(Mode::Heredoc)?)
+                    WordPart::Backquoted(self.next_token_in(&sub_tok, Mode::Heredoc)?)
                 }
-                TokenType::Andopen => WordPart::CmdSub(Self::cmdsub(&sub_tok)?),
-                TokenType::Arith => WordPart::Arith(Self::arithmetic(&sub_tok, Mode::Heredoc)?),
+                TokenType::Andopen => WordPart::CmdSub(self.cmdsub(&sub_tok)?),
+                TokenType::Arith => WordPart::Arith(self.arithmetic(&sub_tok, Mode::Heredoc)?),
                 _ => return None,
             };
             parts.push(part);
@@ -2646,16 +2660,16 @@ impl SyntaxTree {
     ///                | newline_list NEWLINE
     ///                ;
     /// ```
-    pub fn newline_list<'a, T>(tok: &T) -> bool
+    pub fn newline_list<'a, T>(&self, tok: &T) -> bool
     where
         T: Tokenizer<'a>,
     {
-        let newline = tok.next_if_type(TokenType::NewLine);
+        let newline = self.next_if_type(tok, TokenType::NewLine);
         if newline.is_none() {
             return false;
         }
 
-        while tok.next_if_type(TokenType::NewLine).is_some() {}
+        while self.next_if_type(tok, TokenType::NewLine).is_some() {}
 
         true
     }
@@ -2667,11 +2681,11 @@ impl SyntaxTree {
     ///             | EMPTY
     ///             ;
     /// ```
-    pub fn linebreak<'a, T>(tok: &T)
+    pub fn linebreak<'a, T>(&self, tok: &T)
     where
         T: Tokenizer<'a>,
     {
-        Self::newline_list(tok);
+        self.newline_list(tok);
     }
 
     /// BNF:
@@ -2681,15 +2695,15 @@ impl SyntaxTree {
     ///                | ';'
     ///                ;
     /// ```
-    pub fn separator_op<'a, T>(tok: &T) -> Option<Token<'a>>
+    pub fn separator_op<'a, T>(&self, tok: &T) -> Option<Token<'a>>
     where
         T: Tokenizer<'a>,
     {
-        if let Some(andp) = tok.next_if_type(TokenType::Andper) {
+        if let Some(andp) = self.next_if_type(tok, TokenType::Andper) {
             return Some(andp);
         }
 
-        if let Some(semi) = tok.next_if_type(TokenType::Semicolon) {
+        if let Some(semi) = self.next_if_type(tok, TokenType::Semicolon) {
             return Some(semi);
         }
 
@@ -2703,17 +2717,17 @@ impl SyntaxTree {
     ///             | newline_list
     ///             ;
     /// ```
-    pub fn separator<'a, T>(tok: &T) -> Option<Token<'a>>
+    pub fn separator<'a, T>(&self, tok: &T) -> Option<Token<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let sep = Self::separator_op(tok);
+        let sep = self.separator_op(tok);
         if sep.is_some() {
-            Self::linebreak(tok);
+            self.linebreak(tok);
             return sep;
         }
 
-        let newlines = Self::newline_list(tok);
+        let newlines = self.newline_list(tok);
         if newlines {
             return Some(Token {
                 t_type: TokenType::NewLine,
@@ -2735,30 +2749,30 @@ impl SyntaxTree {
     ///                  | newline_list
     ///                  ;
     /// ```
-    pub fn sequential_sep<'a, T>(tok: &T) -> Option<()>
+    pub fn sequential_sep<'a, T>(&self, tok: &T) -> Option<()>
     where
         T: Tokenizer<'a>,
     {
-        if tok.next_if_type(TokenType::Semicolon).is_some() {
-            Self::linebreak(tok);
+        if self.next_if_type(tok, TokenType::Semicolon).is_some() {
+            self.linebreak(tok);
             return Some(());
         }
 
-        Self::newline_list(tok).then_some(())
+        self.newline_list(tok).then_some(())
     }
 
     /// The `WORD` terminal: one part, then every part glued to it (§2.3): plain
     /// text, quotes, parameters and command substitutions with no blank between
     /// them.
-    pub fn word<'a, T>(tok: &T) -> Option<Word<'a>>
+    pub fn word<'a, T>(&self, tok: &T) -> Option<Word<'a>>
     where
         T: Tokenizer<'a>,
     {
-        let first = Self::word_part(tok, true)?;
+        let first = self.word_part(tok, true)?;
         let mut parts = vec![first];
 
-        while tok.peek().is_some_and(|token| token.glued) {
-            let Some(part) = Self::word_part(tok, false) else {
+        while self.peek(tok).is_some_and(|token| token.glued) {
+            let Some(part) = self.word_part(tok, false) else {
                 break;
             };
             parts.push(part);
@@ -2770,31 +2784,31 @@ impl SyntaxTree {
     /// One part of a word, outside quotes. `glued` digits before `<`/`>` are
     /// part of the word (`'a'2>f`), not an `IO_NUMBER`; a word can't start
     /// with them.
-    fn word_part<'a, T>(tok: &T, first: bool) -> Option<WordPart<'a>>
+    fn word_part<'a, T>(&self, tok: &T, first: bool) -> Option<WordPart<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
-        let token = sub_tok.peek()?;
+        let token = self.peek(&sub_tok)?;
 
         let part = match token.t_type {
-            TokenType::Literal => WordPart::Literal(sub_tok.next_token()?),
-            TokenType::IoNumber if !first => WordPart::Literal(sub_tok.next_token()?),
+            TokenType::Literal => WordPart::Literal(self.next_token(&sub_tok)?),
+            TokenType::IoNumber if !first => WordPart::Literal(self.next_token(&sub_tok)?),
             TokenType::Param | TokenType::ParamOpen => {
-                WordPart::Param(Self::param_expansion(&sub_tok, Mode::Normal)?)
+                WordPart::Param(self.param_expansion(&sub_tok, Mode::Normal)?)
             }
-            TokenType::Backquoted => WordPart::Backquoted(sub_tok.next_token()?),
-            TokenType::Andopen => WordPart::CmdSub(Self::cmdsub(&sub_tok)?),
-            TokenType::Arith => WordPart::Arith(Self::arithmetic(&sub_tok, Mode::Normal)?),
+            TokenType::Backquoted => WordPart::Backquoted(self.next_token(&sub_tok)?),
+            TokenType::Andopen => WordPart::CmdSub(self.cmdsub(&sub_tok)?),
+            TokenType::Arith => WordPart::Arith(self.arithmetic(&sub_tok, Mode::Normal)?),
             TokenType::SQuote => {
-                let quote = sub_tok.next_token()?;
-                let _open = Opened::new(tok, quote.span(), "quote");
-                WordPart::SingleQuoted(Self::single_quoted(&sub_tok)?)
+                let quote = self.next_token(&sub_tok)?;
+                let _open = self.errors.enter(quote.span(), "quote");
+                WordPart::SingleQuoted(self.single_quoted(&sub_tok)?)
             }
             TokenType::DQuote => {
-                let quote = sub_tok.next_token()?;
-                let _open = Opened::new(tok, quote.span(), "quote");
-                WordPart::DoubleQuoted(Self::double_quoted(&sub_tok)?)
+                let quote = self.next_token(&sub_tok)?;
+                let _open = self.errors.enter(quote.span(), "quote");
+                WordPart::DoubleQuoted(self.double_quoted(&sub_tok)?)
             }
             _ => return None,
         };
@@ -2806,16 +2820,17 @@ impl SyntaxTree {
     /// The text between single quotes, after the opening `'`, up to and with
     /// the closing one: none for `''`, a token per line when it spans lines.
     /// `None` when the closing quote is missing.
-    fn single_quoted<'a, T>(tok: &T) -> Option<Vec<Token<'a>>>
+    fn single_quoted<'a, T>(&self, tok: &T) -> Option<Vec<Token<'a>>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let texts =
-            std::iter::from_fn(|| sub_tok.next_if_type_in(Mode::SingleQuoted, TokenType::SqText))
-                .collect();
-        sub_tok.next_if_type_in(Mode::SingleQuoted, TokenType::SQuote)?;
+        let texts = std::iter::from_fn(|| {
+            self.next_if_type_in(&sub_tok, Mode::SingleQuoted, TokenType::SqText)
+        })
+        .collect();
+        self.next_if_type_in(&sub_tok, Mode::SingleQuoted, TokenType::SQuote)?;
 
         tok.merge(sub_tok);
         Some(texts)
@@ -2834,13 +2849,13 @@ impl SyntaxTree {
     ///
     /// `None` (a syntax error) for a `${` that doesn't name a parameter
     /// (`${}`, `${a b}`), has no `}`, or a bad operator.
-    fn param_expansion<'a, T>(tok: &T, mode: Mode) -> Option<ParamExpansion<'a>>
+    fn param_expansion<'a, T>(&self, tok: &T, mode: Mode) -> Option<ParamExpansion<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        if let Some(token) = sub_tok.next_if_type_in(mode, TokenType::Param) {
+        if let Some(token) = self.next_if_type_in(&sub_tok, mode, TokenType::Param) {
             let param = Parameter::from_name(token.value.strip_prefix('$')?)?;
             tok.merge(sub_tok);
             return Some(ParamExpansion {
@@ -2851,26 +2866,27 @@ impl SyntaxTree {
             });
         }
 
-        let open = sub_tok.next_if_type_in(mode, TokenType::ParamOpen)?;
+        let open = self.next_if_type_in(&sub_tok, mode, TokenType::ParamOpen)?;
         let open_span = open.span();
-        let _open = Opened::new(tok, open_span, "`${`");
-        let length = sub_tok
-            .next_if_type_in(Mode::ParamName, TokenType::ParamHash)
+        let _open = self.errors.enter(open_span, "`${`");
+        let length = self
+            .next_if_type_in(&sub_tok, Mode::ParamName, TokenType::ParamHash)
             .is_some();
         // From here on, a failure that is not the end of the input is a bad
         // substitution (the end of the input is incomplete, see `parse`).
         let bad = || {
             // A newline that ends the buffer is the end of the input too.
             let rest = sub_tok.clone();
-            if rest.next_if_type(TokenType::NewLine).is_some() && rest.next_is_eof() {
-                sub_tok.note_failure_at_end();
+            if self.next_if_type(&rest, TokenType::NewLine).is_some() && self.next_is_eof(&rest) {
+                self.errors.note_failure_at_end();
                 return None;
             }
-            sub_tok.note_bad_substitution(open_span);
+            self.errors.note_bad_substitution(open_span);
             None
         };
-        let Some(name) = sub_tok.next_if_type_in(Mode::ParamName, TokenType::ParamName) else {
-            return match sub_tok.peek_in(Mode::ParamName) {
+        let Some(name) = self.next_if_type_in(&sub_tok, Mode::ParamName, TokenType::ParamName)
+        else {
+            return match self.peek_in(&sub_tok, Mode::ParamName) {
                 Some(t) if t.t_type == TokenType::Eof => None,
                 _ => bad(),
             };
@@ -2879,7 +2895,7 @@ impl SyntaxTree {
             return bad();
         };
 
-        let next = match sub_tok.next_token_in(Mode::ParamOp) {
+        let next = match self.next_token_in(&sub_tok, Mode::ParamOp) {
             Some(next) => next,
             None => return bad(),
         };
@@ -2888,7 +2904,7 @@ impl SyntaxTree {
             TokenType::CloseBrace => None,
             TokenType::ParamOp if !length => {
                 let quoted = matches!(mode, Mode::DoubleQuoted | Mode::ParamWordDq | Mode::Heredoc);
-                let word = Self::param_word(&sub_tok, quoted)?;
+                let word = self.param_word(&sub_tok, quoted)?;
                 match ParamOp::new(next.value, word) {
                     Some(op) => Some(op),
                     None => return bad(),
@@ -2918,7 +2934,7 @@ impl SyntaxTree {
     /// The word after the operator of a `${...}`, up to and with its `}`.
     /// `quoted` inside double quotes, where `'` is an ordinary character. It
     /// can be empty (`${x:-}`).
-    fn param_word<'a, T>(tok: &T, quoted: bool) -> Option<Word<'a>>
+    fn param_word<'a, T>(&self, tok: &T, quoted: bool) -> Option<Word<'a>>
     where
         T: Tokenizer<'a>,
     {
@@ -2931,29 +2947,29 @@ impl SyntaxTree {
         let mut parts = Vec::new();
 
         loop {
-            let token = sub_tok.peek_in(mode)?;
+            let token = self.peek_in(&sub_tok, mode)?;
             let part = match token.t_type {
                 TokenType::CloseBrace => {
-                    sub_tok.next_token_in(mode)?;
+                    self.next_token_in(&sub_tok, mode)?;
                     tok.merge(sub_tok);
                     return Some(Word { parts });
                 }
                 TokenType::Literal | TokenType::ParamDqText => {
-                    WordPart::Literal(sub_tok.next_token_in(mode)?)
+                    WordPart::Literal(self.next_token_in(&sub_tok, mode)?)
                 }
                 TokenType::Param | TokenType::ParamOpen => {
-                    WordPart::Param(Self::param_expansion(&sub_tok, mode)?)
+                    WordPart::Param(self.param_expansion(&sub_tok, mode)?)
                 }
-                TokenType::Andopen => WordPart::CmdSub(Self::cmdsub(&sub_tok)?),
-                TokenType::Arith => WordPart::Arith(Self::arithmetic(&sub_tok, mode)?),
-                TokenType::Backquoted => WordPart::Backquoted(sub_tok.next_token_in(mode)?),
+                TokenType::Andopen => WordPart::CmdSub(self.cmdsub(&sub_tok)?),
+                TokenType::Arith => WordPart::Arith(self.arithmetic(&sub_tok, mode)?),
+                TokenType::Backquoted => WordPart::Backquoted(self.next_token_in(&sub_tok, mode)?),
                 TokenType::SQuote => {
-                    sub_tok.next_token_in(mode)?;
-                    WordPart::SingleQuoted(Self::single_quoted(&sub_tok)?)
+                    self.next_token_in(&sub_tok, mode)?;
+                    WordPart::SingleQuoted(self.single_quoted(&sub_tok)?)
                 }
                 TokenType::DQuote => {
-                    sub_tok.next_token_in(mode)?;
-                    WordPart::DoubleQuoted(Self::double_quoted(&sub_tok)?)
+                    self.next_token_in(&sub_tok, mode)?;
+                    WordPart::DoubleQuoted(self.double_quoted(&sub_tok)?)
                 }
                 // The end of the input: no `}`.
                 _ => return None,
@@ -2964,7 +2980,7 @@ impl SyntaxTree {
 
     /// The parts between double quotes, after the opening `"`, up to and with
     /// the closing one. `None` when it is missing.
-    fn double_quoted<'a, T>(tok: &T) -> Option<Vec<WordPart<'a>>>
+    fn double_quoted<'a, T>(&self, tok: &T) -> Option<Vec<WordPart<'a>>>
     where
         T: Tokenizer<'a>,
     {
@@ -2972,26 +2988,26 @@ impl SyntaxTree {
         let mut parts = Vec::new();
 
         loop {
-            let token = sub_tok.peek_in(Mode::DoubleQuoted)?;
+            let token = self.peek_in(&sub_tok, Mode::DoubleQuoted)?;
             let part = match token.t_type {
                 TokenType::DQuote => {
-                    sub_tok.next_token_in(Mode::DoubleQuoted)?;
+                    self.next_token_in(&sub_tok, Mode::DoubleQuoted)?;
                     tok.merge(sub_tok);
                     return Some(parts);
                 }
-                TokenType::DqText => WordPart::Literal(sub_tok.next_token_in(Mode::DoubleQuoted)?),
+                TokenType::DqText => {
+                    WordPart::Literal(self.next_token_in(&sub_tok, Mode::DoubleQuoted)?)
+                }
                 TokenType::Param | TokenType::ParamOpen => {
-                    WordPart::Param(Self::param_expansion(&sub_tok, Mode::DoubleQuoted)?)
+                    WordPart::Param(self.param_expansion(&sub_tok, Mode::DoubleQuoted)?)
                 }
                 TokenType::Backquoted => {
-                    WordPart::Backquoted(sub_tok.next_token_in(Mode::DoubleQuoted)?)
+                    WordPart::Backquoted(self.next_token_in(&sub_tok, Mode::DoubleQuoted)?)
                 }
                 // `$(` is the same token in both modes, the content is parsed
                 // outside quotes.
-                TokenType::Andopen => WordPart::CmdSub(Self::cmdsub(&sub_tok)?),
-                TokenType::Arith => {
-                    WordPart::Arith(Self::arithmetic(&sub_tok, Mode::DoubleQuoted)?)
-                }
+                TokenType::Andopen => WordPart::CmdSub(self.cmdsub(&sub_tok)?),
+                TokenType::Arith => WordPart::Arith(self.arithmetic(&sub_tok, Mode::DoubleQuoted)?),
                 _ => return None,
             };
             parts.push(part);
@@ -3000,18 +3016,19 @@ impl SyntaxTree {
 
     /// The reserved word `expected` (`If`, `Then`, `Fi`... in the grammar): a
     /// word that is exactly its text, unquoted.
-    fn reserved_word<'a, T>(tok: &T, expected: ReservedWord) -> Option<Span>
+    fn reserved_word<'a, T>(&self, tok: &T, expected: ReservedWord) -> Option<Span>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let first = sub_tok.peek();
-        let span = match Self::word(&sub_tok) {
+        let first = self.peek(&sub_tok);
+        let span = match self.word(&sub_tok) {
             Some(word) if reserved(&word) == Some(expected) => word.span()?,
             _ => {
                 if let Some(first) = &first {
-                    tok.note_failure(first, Some(format!("`{}`", expected.text())));
+                    self.errors
+                        .note_failure(first, Some(format!("`{}`", expected.text())));
                 }
                 return None;
             }
@@ -3025,13 +3042,13 @@ impl SyntaxTree {
     /// The `ASSIGNMENT_WORD` terminal (rule 7b): a word whose first part is
     /// unquoted text with an `=` after a valid name, `name=value`. The rest of
     /// the word, from after the `=`, is the value.
-    pub fn assignment_word<'a, T>(tok: &T) -> Option<AssignmentWord<'a>>
+    pub fn assignment_word<'a, T>(&self, tok: &T) -> Option<AssignmentWord<'a>>
     where
         T: Tokenizer<'a>,
     {
         let sub_tok = tok.clone();
 
-        let word = Self::word(&sub_tok)?;
+        let word = self.word(&sub_tok)?;
         let mut parts = word.parts.into_iter();
 
         let Some(WordPart::Literal(first)) = parts.next() else {
@@ -3066,6 +3083,82 @@ impl SyntaxTree {
             value: Word { parts: value_parts },
         })
     }
+
+    // The reads of the tokenizer: every rule reads through these, which note
+    // what the read says about the input (`ParseErrors::read`). The tokenizer
+    // only lexes.
+
+    fn next_token_in<'a, T>(&self, tok: &T, mode: Mode) -> Option<Token<'a>>
+    where
+        T: Tokenizer<'a>,
+    {
+        let token = tok.next_token_in(mode);
+        self.errors.read(token.as_ref(), mode, tok.take_ran_out());
+        token
+    }
+
+    fn next_token<'a, T>(&self, tok: &T) -> Option<Token<'a>>
+    where
+        T: Tokenizer<'a>,
+    {
+        self.next_token_in(tok, Mode::Normal)
+    }
+
+    fn peek_in<'a, T>(&self, tok: &T, mode: Mode) -> Option<Token<'a>>
+    where
+        T: Tokenizer<'a>,
+    {
+        self.next_token_in(&tok.clone(), mode)
+    }
+
+    fn peek<'a, T>(&self, tok: &T) -> Option<Token<'a>>
+    where
+        T: Tokenizer<'a>,
+    {
+        self.peek_in(tok, Mode::Normal)
+    }
+
+    fn next_is_eof<'a, T>(&self, tok: &T) -> bool
+    where
+        T: Tokenizer<'a>,
+    {
+        self.peek(tok)
+            .is_some_and(|token| token.t_type == TokenType::Eof)
+    }
+
+    /// The next token when it is a `t_type`; otherwise the attempt fails
+    /// there, looking for one.
+    fn next_if_type_in<'a, T>(&self, tok: &T, mode: Mode, t_type: TokenType) -> Option<Token<'a>>
+    where
+        T: Tokenizer<'a>,
+    {
+        match self.peek_in(tok, mode) {
+            Some(token) if token.t_type == t_type => self.next_token_in(tok, mode),
+            Some(token) => {
+                self.errors
+                    .note_failure(&token, t_type.describe().map(String::from));
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn next_if_type<'a, T>(&self, tok: &T, t_type: TokenType) -> Option<Token<'a>>
+    where
+        T: Tokenizer<'a>,
+    {
+        self.next_if_type_in(tok, Mode::Normal, t_type)
+    }
+
+    /// The parser found `word`, the token of a word of one unquoted literal,
+    /// where a command name goes (`command`) or among the arguments of a
+    /// command: when it looks for the aliases to substitute (§2.3.1), it
+    /// notes it.
+    fn alias_word(&self, word: &Token, command: bool) {
+        if let Some(aliases) = &self.aliases {
+            aliases.word(word.value, word.start, command);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3086,7 +3179,7 @@ mod tests {
     /// The parameter expansion a word of one part is.
     fn expansion(input: &str) -> ParamExpansion<'_> {
         let tok = UnbufferedTokenizer::new(input);
-        let word = SyntaxTree::word(&tok).expect(input);
+        let word = SyntaxTree::new().word(&tok).expect(input);
         assert!(tok.next_is_eof(), "{input}: not all of it");
 
         let [WordPart::Param(expansion)] = word.parts.as_slice() else {
@@ -3183,7 +3276,7 @@ mod tests {
     #[test]
     fn the_word_inside_double_quotes() {
         let tok = UnbufferedTokenizer::new("\"${x:-'a'}${y:-\"b c\"}\"");
-        let word = SyntaxTree::word(&tok).unwrap();
+        let word = SyntaxTree::new().word(&tok).unwrap();
         assert!(tok.next_is_eof());
 
         let [WordPart::DoubleQuoted(inner)] = word.parts.as_slice() else {
@@ -3227,13 +3320,13 @@ mod tests {
     #[test]
     fn assignment_word_needs_a_valid_name() {
         let tok = UnbufferedTokenizer::new("MY_VAR=a\\ b");
-        let word = SyntaxTree::assignment_word(&tok).unwrap();
+        let word = SyntaxTree::new().assignment_word(&tok).unwrap();
         assert_eq!(word.key, "MY_VAR");
         assert_eq!(word.value.to_string(), "a\\ b");
 
         for input in ["=x", "'X'=1", "X\\=1", "a-b=1", "$X=1"] {
             let tok = UnbufferedTokenizer::new(input);
-            assert!(SyntaxTree::assignment_word(&tok).is_none(), "{input}");
+            assert!(SyntaxTree::new().assignment_word(&tok).is_none(), "{input}");
         }
     }
 
@@ -3246,7 +3339,7 @@ mod tests {
             ("X=", "", 0),
         ] {
             let tok = UnbufferedTokenizer::new(input);
-            let word = SyntaxTree::assignment_word(&tok).expect(input);
+            let word = SyntaxTree::new().assignment_word(&tok).expect(input);
             assert_eq!(word.key, "X");
             assert_eq!(word.value.to_string(), value, "{input}");
             assert_eq!(word.value.parts.len(), parts, "{input}");
@@ -3256,7 +3349,7 @@ mod tests {
     #[test]
     fn glued_parts_make_one_word() {
         let tok = UnbufferedTokenizer::new("a'b'\"c $d\"$(e)f g");
-        let word = SyntaxTree::word(&tok).unwrap();
+        let word = SyntaxTree::new().word(&tok).unwrap();
 
         assert_eq!(word.to_string(), "a'b'\"c $d\"$(e)f");
         assert!(matches!(
@@ -3269,14 +3362,14 @@ mod tests {
                 WordPart::Literal(_),
             ] if inner.len() == 2
         ));
-        assert_eq!(SyntaxTree::word(&tok).unwrap().to_string(), "g");
+        assert_eq!(SyntaxTree::new().word(&tok).unwrap().to_string(), "g");
     }
 
     #[test]
     fn an_unterminated_quote_is_not_a_word() {
         for input in ["'abc", "\"abc", "a\"b"] {
             let tok = UnbufferedTokenizer::new(input);
-            let word = SyntaxTree::word(&tok);
+            let word = SyntaxTree::new().word(&tok);
             assert!(word.is_none_or(|w| w.to_string() != input), "{input}");
         }
     }
@@ -3290,7 +3383,7 @@ mod tests {
         ];
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-        let program = SyntaxTree::program(&tok).unwrap();
+        let program = SyntaxTree::new().program(&tok).unwrap();
         assert!(tok.next_is_eof());
 
         let [command @ List::SequentialList(_)] = program.child.commands.as_slice() else {
@@ -3302,7 +3395,8 @@ mod tests {
     #[test]
     fn dup_targets_are_words() {
         let tok = UnbufferedTokenizer::new("2>&$(n) <&- 3>&foo");
-        let redirects: Vec<_> = std::iter::from_fn(|| SyntaxTree::io_redirect(&tok)).collect();
+        let redirects: Vec<_> =
+            std::iter::from_fn(|| SyntaxTree::new().io_redirect(&tok)).collect();
 
         assert!(matches!(
             redirects.as_slice(),
@@ -3333,7 +3427,7 @@ mod tests {
         let lines = vec!["a;\n".to_string(), "b &\n".to_string()];
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-        let program = SyntaxTree::program(&tok).unwrap();
+        let program = SyntaxTree::new().program(&tok).unwrap();
 
         assert!(matches!(
             program.child.commands.as_slice(),
@@ -3346,7 +3440,7 @@ mod tests {
         let lines = vec![format!("{input}\n")];
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-        let program = SyntaxTree::program(&tok).expect(input);
+        let program = SyntaxTree::new().program(&tok).expect(input);
         assert!(tok.next_is_eof(), "{input}: not fully parsed");
 
         let commands: Vec<String> = program
@@ -3401,7 +3495,7 @@ mod tests {
         ];
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-        let program = SyntaxTree::program(&tok).unwrap();
+        let program = SyntaxTree::new().program(&tok).unwrap();
         assert!(tok.next_is_eof());
         assert_eq!(
             program.child.commands[0].to_string(),
@@ -3415,7 +3509,7 @@ mod tests {
         let Some(Command::Compound {
             command: CompoundCommand::If(clause),
             ..
-        }) = SyntaxTree::command(&tok)
+        }) = SyntaxTree::new().command(&tok)
         else {
             panic!("an if expected");
         };
@@ -3459,7 +3553,7 @@ mod tests {
             let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
             let text = lines.concat();
             let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-            let program = SyntaxTree::program(&tok).unwrap();
+            let program = SyntaxTree::new().program(&tok).unwrap();
             assert!(tok.next_is_eof(), "{printed}");
             assert_eq!(program.child.commands[0].to_string(), printed);
         }
@@ -3471,7 +3565,7 @@ mod tests {
         let Some(Command::Compound {
             command: CompoundCommand::For(clause),
             ..
-        }) = SyntaxTree::command(&tok)
+        }) = SyntaxTree::new().command(&tok)
         else {
             panic!("{input}: a for expected");
         };
@@ -3562,7 +3656,7 @@ mod tests {
         .collect();
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-        let program = SyntaxTree::program(&tok).unwrap();
+        let program = SyntaxTree::new().program(&tok).unwrap();
         assert!(tok.next_is_eof());
         assert_eq!(
             program.child.commands[0].to_string(),
@@ -3576,7 +3670,7 @@ mod tests {
         let Some(Command::Compound {
             command: CompoundCommand::Case(clause),
             ..
-        }) = SyntaxTree::command(&tok)
+        }) = SyntaxTree::new().command(&tok)
         else {
             panic!("a case expected");
         };
@@ -3636,7 +3730,7 @@ mod tests {
             .collect();
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-        let program = SyntaxTree::program(&tok).unwrap();
+        let program = SyntaxTree::new().program(&tok).unwrap();
         assert!(tok.next_is_eof());
         assert_eq!(program.child.commands[0].to_string(), "while a; do b; done");
     }
@@ -3647,7 +3741,7 @@ mod tests {
         let Some(Command::Compound {
             command: CompoundCommand::While(clause),
             ..
-        }) = SyntaxTree::command(&tok)
+        }) = SyntaxTree::new().command(&tok)
         else {
             panic!("a while expected");
         };
@@ -3658,7 +3752,7 @@ mod tests {
         let Some(Command::Compound {
             command: CompoundCommand::Until(clause),
             ..
-        }) = SyntaxTree::command(&tok)
+        }) = SyntaxTree::new().command(&tok)
         else {
             panic!("an until expected");
         };
@@ -3687,7 +3781,7 @@ mod tests {
         let lines = vec![format!("{input}\n")];
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-        SyntaxTree::program(&tok).is_some() && tok.next_is_eof()
+        SyntaxTree::new().program(&tok).is_some() && tok.next_is_eof()
     }
 
     #[test]
@@ -3722,7 +3816,10 @@ mod tests {
         ] {
             let tok = UnbufferedTokenizer::new(input);
             assert!(
-                matches!(SyntaxTree::command(&tok), Some(Command::UnsubCommand(_))),
+                matches!(
+                    SyntaxTree::new().command(&tok),
+                    Some(Command::UnsubCommand(_))
+                ),
                 "{input}"
             );
             assert!(tok.next_is_eof(), "{input}");
@@ -3787,7 +3884,7 @@ mod tests {
         let lines = vec!["f() { a; b & } >x 2>&1\n".to_string()];
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-        let Some(Command::Function(definition)) = SyntaxTree::command(&tok) else {
+        let Some(Command::Function(definition)) = SyntaxTree::new().command(&tok) else {
             panic!("not a function");
         };
 
@@ -3798,7 +3895,7 @@ mod tests {
     /// The first command of `text`.
     fn first_command(text: &str) -> Option<Command<'_>> {
         let tok = crate::tokenizer::BufTokenizer::from_text(text);
-        SyntaxTree::command(&tok)
+        SyntaxTree::new().command(&tok)
     }
 
     #[test]
@@ -3818,7 +3915,7 @@ mod tests {
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
 
-        let Some(Command::UnsubCommand(command)) = SyntaxTree::command(&tok) else {
+        let Some(Command::UnsubCommand(command)) = SyntaxTree::new().command(&tok) else {
             panic!("not a simple command");
         };
         let Redirect::Here(here) = &command.redirections[0] else {
@@ -3830,7 +3927,7 @@ mod tests {
         assert_eq!(command.to_string(), "cat <<-'E' >out");
 
         // The tokenizer goes from the operator's line to the line after the body.
-        SyntaxTree::newline_list(&tok);
+        SyntaxTree::new().newline_list(&tok);
         assert_eq!(tok.next_token().map(|t| t.value), Some("next"));
     }
 
@@ -3847,7 +3944,7 @@ mod tests {
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
         assert!(matches!(
-            SyntaxTree::parse(&tok).map(drop),
+            SyntaxTree::new().parse(&tok).map(drop),
             Err(ParseError::Incomplete(_))
         ));
 
@@ -3855,7 +3952,42 @@ mod tests {
         let text = lines.concat();
         let lines = crate::lines::Lines::new(&text).final_input(true);
         let tok = crate::tokenizer::BufTokenizer::from_lines(lines);
-        assert!(SyntaxTree::parse(&tok).is_ok());
+        assert!(SyntaxTree::new().parse(&tok).is_ok());
+    }
+
+    /// How `parse` sorts the input that doesn't parse.
+    fn parse_error(input: &str) -> ParseError {
+        let tok = crate::tokenizer::BufTokenizer::from_text(input);
+        SyntaxTree::new().parse(&tok).map(drop).unwrap_err()
+    }
+
+    #[test]
+    fn the_end_of_an_arithmetic_body_is_not_the_end_of_the_input() {
+        // The body of `$((...))` is parsed on its own up to its end: that
+        // doesn't make the `)` after it an incomplete input.
+        assert!(matches!(
+            parse_error("echo $((1 + 2)) )\n"),
+            ParseError::Unexpected(Some(failure)) if failure.text == ")"
+        ));
+        assert!(matches!(
+            parse_error("echo $((1 + 2)) |\n"),
+            ParseError::Incomplete(_)
+        ));
+    }
+
+    #[test]
+    fn the_furthest_failure_is_the_error() {
+        let ParseError::Unexpected(Some(failure)) = parse_error("if true; then fi\n") else {
+            panic!("not unexpected");
+        };
+        assert_eq!(failure.text, "fi");
+        assert!(failure.expected.contains(&"a command".to_string()));
+
+        // At the end: the innermost construct still open.
+        let ParseError::Incomplete(Some(failure)) = parse_error("if true; then (echo\n") else {
+            panic!("not incomplete");
+        };
+        assert_eq!(failure.open.map(|(_, what)| what), Some("`(`"));
     }
 
     #[test]
@@ -3902,6 +4034,6 @@ mod tests {
         let lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
-        assert!(SyntaxTree::parse(&tok).is_ok());
+        assert!(SyntaxTree::new().parse(&tok).is_ok());
     }
 }

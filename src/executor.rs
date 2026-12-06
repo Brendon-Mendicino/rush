@@ -2268,7 +2268,7 @@ impl Executor {
         let source = SourceText::new(origin, lines.id(), Rc::clone(text), 1);
         let tokenizer = BufTokenizer::from_lines(lines);
 
-        match SyntaxTree::parse(&tokenizer) {
+        match SyntaxTree::new().parse(&tokenizer) {
             Ok(program) => {
                 let _running = diagnostic::enter(&source);
                 self.program(&program)
@@ -2866,7 +2866,7 @@ impl Executor {
 
         // The whole input must be consumed, otherwise there is some garbage the
         // grammar could not match.
-        let program = match SyntaxTree::parse(&tokenizer) {
+        let program = match SyntaxTree::new().parse(&tokenizer) {
             Ok(program) => program,
             Err(ParseError::Incomplete(_)) if more_input => return Ok(None),
             Err(error) => {

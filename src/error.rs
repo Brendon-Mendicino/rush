@@ -53,8 +53,7 @@ use crate::{
     nix,
     shell::ReadonlyError,
     source::{SourceText, Span, Spanned},
-    syntax::ParseError,
-    tokenizer::Failure,
+    syntax::{Failure, ParseError},
 };
 
 /// What an error is, as §2.8.1 sorts them.

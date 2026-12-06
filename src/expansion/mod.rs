@@ -161,7 +161,8 @@ pub fn heredoc(here: &HereDoc, host: &mut dyn Host) -> Result<String, ExpansionE
     }
 
     let tokenizer = BufTokenizer::from_text(&here.body);
-    let parts = SyntaxTree::here_body(&tokenizer)
+    let parts = SyntaxTree::new()
+        .here_body(&tokenizer)
         .ok_or_else(|| ExpansionError::expansion("syntax error: bad substitution"))?;
 
     Ok(word::expand(&Word { parts }, true, host)?.into_text())
@@ -173,7 +174,8 @@ pub fn heredoc(here: &HereDoc, host: &mut dyn Host) -> Result<String, ExpansionE
 /// only for `PS1`).
 pub fn prompt(text: &str, host: &mut dyn Host) -> Result<String, ExpansionError> {
     let tokenizer = BufTokenizer::from_text(text);
-    let parts = SyntaxTree::here_body(&tokenizer)
+    let parts = SyntaxTree::new()
+        .here_body(&tokenizer)
         .ok_or_else(|| ExpansionError::expansion("syntax error: bad substitution"))?;
 
     Ok(word::expand(&Word { parts }, true, host)?.into_text())

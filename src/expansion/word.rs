@@ -389,7 +389,9 @@ mod tests {
     }
 
     fn fields(input: &str, host: &mut FakeHost) -> Vec<String> {
-        let word = SyntaxTree::word(&UnbufferedTokenizer::new(input)).unwrap();
+        let word = SyntaxTree::new()
+            .word(&UnbufferedTokenizer::new(input))
+            .unwrap();
         expansion::fields(&word, host).unwrap()
     }
 
