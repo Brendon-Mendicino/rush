@@ -11,7 +11,7 @@ use crate::{
     job::{JobId, JobTable},
     nix,
     shell::{self, Shell, Value, VarAttr},
-    source::Loc,
+    source::Span,
     syntax,
 };
 
@@ -76,7 +76,7 @@ pub struct Builtin<'stream, 'args, 'arg, 'shell, 'jobs> {
     pub jobs: &'jobs mut JobTable,
     /// Where the command is in the source: what the diagnostic of an error
     /// the built-in returns marks.
-    pub loc: Option<Loc>,
+    pub span: Option<Span>,
 }
 
 /// How a built-in finished.
@@ -163,7 +163,7 @@ pub fn run(f: FnBuiltin, mut bi: Builtin) -> Result<Status, Error> {
     // status still tells that it failed.
     let error = match result {
         Ok(status) => return Ok(status),
-        Err(error) => error.with_command(bi.args[0]).at(&bi.loc, ""),
+        Err(error) => error.with_command(bi.args[0]).at(&bi.span, ""),
     };
 
     match error.usage() {
@@ -483,7 +483,7 @@ impl Builtin<'_, '_, '_, '_, '_> {
     pub(self) fn report(&mut self, message: impl Display) -> io::Result<()> {
         Error::new(1, message.to_string())
             .with_command(self.args[0])
-            .at(&self.loc, "")
+            .at(&self.span, "")
             .report(self.stderr)
     }
 }
@@ -540,7 +540,7 @@ mod tests {
                 args,
                 shell: &mut shell,
                 jobs: &mut jobs,
-                loc: None,
+                span: None,
             },
         );
 

@@ -2,12 +2,12 @@
 //! needs to show the line of an error with a mark under the part that caused
 //! it (`diagnostic.rs`).
 //!
-//! The syntax tree borrows its text from the input (`Token::value` is a slice
-//! of it), so where a node is needs no bookkeeping in the tokenizer: a
-//! [`Loc`] is the address range of the node's text, and the [`SourceText`]
-//! the tree was parsed from turns it into byte offsets ([`SourceText::span`]).
-//! `Token::start`/`end` can't serve: they count from the start of the token's
-//! line.
+//! Every text the shell parses has a [`SourceId`], and every token says which
+//! text it is in and where (`Token::source`, `start`, `end`: offsets in the
+//! whole text, the lines one after the other). A node of the syntax tree is a
+//! [`Span`] made of its tokens' ([`Spanned`]); the [`SourceText`] with the
+//! same id turns it into the range of the text as written
+//! ([`SourceText::range`]).
 
 use std::{
     fmt,
@@ -23,17 +23,11 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceId(u32);
 
-/// Where a piece of text is in memory: the address of its first byte and one
-/// past its last. Only meaningful against the text it was cut from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Loc {
-    start: usize,
-    end: usize,
-}
-
-/// A range of bytes in a [`SourceText`].
+/// Where a piece of a text is: the text, and the offsets of its first byte
+/// and of the one after its last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
+    pub source: SourceId,
     pub start: usize,
     pub end: usize,
 }
@@ -63,8 +57,10 @@ pub enum Origin {
 #[derive(Debug)]
 pub struct SourceText {
     pub origin: Origin,
-    /// The text as it was parsed (after alias substitution): the one the
-    /// [`Loc`]s point into.
+    /// The id of the text: the [`Span`]s with it are in it.
+    pub id: SourceId,
+    /// The text as it was parsed (after alias substitution): what the offsets
+    /// of the [`Span`]s count in.
     pub text: Rc<str>,
     /// The number of its first line in its origin (a script read a line at
     /// a time is parsed a command at a time), from 1.
@@ -98,9 +94,9 @@ struct Segment {
 }
 
 /// A node of the syntax tree that knows where its text is.
-pub trait Located {
+pub trait Spanned {
     /// `None` for a node without text (an empty word, `''`).
-    fn loc(&self) -> Option<Loc>;
+    fn span(&self) -> Option<Span>;
 }
 
 impl SourceId {
@@ -114,26 +110,22 @@ impl SourceId {
     }
 }
 
-impl Loc {
-    /// Where `text` is.
-    pub fn of(text: &str) -> Self {
-        let start = text.as_ptr() as usize;
-        Self {
-            start,
-            end: start + text.len(),
-        }
+impl Span {
+    pub fn new(source: SourceId, start: usize, end: usize) -> Self {
+        Self { source, start, end }
     }
 
-    /// The address of the first byte: places in one text compare by it.
-    pub fn start(self) -> usize {
-        self.start
-    }
-
-    /// From the start of `self` to the end of `other`.
+    /// From the start of `self` to the end of `other`, which is in the same
+    /// text (otherwise it is `self`).
     pub fn to(self, other: Self) -> Self {
+        if other.source != self.source {
+            return self;
+        }
+
         Self {
             start: self.start.min(other.start),
             end: self.end.max(other.end),
+            ..self
         }
     }
 
@@ -141,18 +133,17 @@ impl Loc {
     /// quotes around a quoted text, the `$` before a name.
     pub fn widen(self, before: usize, after: usize) -> Self {
         Self {
-            start: self.start - before,
+            start: self.start.saturating_sub(before),
             end: self.end + after,
+            ..self
         }
     }
 
     /// The smallest range that covers every one of them.
-    pub fn join(locs: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
-        locs.into_iter().flatten().reduce(Self::to)
+    pub fn join(spans: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
+        spans.into_iter().flatten().reduce(Self::to)
     }
-}
 
-impl Span {
     pub fn range(self) -> Range<usize> {
         self.start..self.end
     }
@@ -173,9 +164,10 @@ impl fmt::Display for Origin {
 }
 
 impl SourceText {
-    pub fn new(origin: Origin, text: Rc<str>, first_line: usize) -> Rc<Self> {
+    pub fn new(origin: Origin, id: SourceId, text: Rc<str>, first_line: usize) -> Rc<Self> {
         Rc::new(Self {
             origin,
+            id,
             text,
             first_line,
             written: None,
@@ -186,6 +178,7 @@ impl SourceText {
     /// mapped back to it by `map`.
     pub fn rewritten(
         origin: Origin,
+        id: SourceId,
         text: Rc<str>,
         first_line: usize,
         written: Rc<str>,
@@ -193,6 +186,7 @@ impl SourceText {
     ) -> Rc<Self> {
         Rc::new(Self {
             origin,
+            id,
             text,
             first_line,
             written: Some((written, map)),
@@ -200,7 +194,7 @@ impl SourceText {
     }
 
     /// The text as the user wrote it: what a diagnostic shows, and what the
-    /// spans count in.
+    /// ranges of [`range`](Self::range) count in.
     pub fn shown(&self) -> &str {
         match &self.written {
             Some((written, _)) => written,
@@ -208,18 +202,18 @@ impl SourceText {
         }
     }
 
-    /// Where `loc` is in the text as written ([`shown`](Self::shown)): `None`
-    /// when it is not a piece of the parsed text (a node parsed from another
-    /// text, like the body of a here-document).
-    pub fn span(&self, loc: Loc) -> Option<Span> {
-        let base = self.text.as_ptr() as usize;
-        let start = loc.start.checked_sub(base)?;
-        let end = loc.end.checked_sub(base)?;
-        let span = (start <= end && end <= self.text.len()).then_some(Span { start, end })?;
+    /// Where `span` is in the text as written ([`shown`](Self::shown)):
+    /// `None` when it is in another text (a node parsed from the body of a
+    /// here-document).
+    pub fn range(&self, span: Span) -> Option<Range<usize>> {
+        let fits = span.source == self.id && span.start <= span.end && span.end <= self.text.len();
+        if !fits {
+            return None;
+        }
 
         Some(match &self.written {
-            Some((_, map)) => map.span(span),
-            None => span,
+            Some((_, map)) => map.range(span.range()),
+            None => span.range(),
         })
     }
 }
@@ -273,12 +267,9 @@ impl OffsetMap {
     }
 
     /// The range of the old text a range of the current one stands for.
-    pub fn span(&self, span: Span) -> Span {
-        let start = self.point(span.start, false);
-        Span {
-            start,
-            end: self.point(span.end, true).max(start),
-        }
+    pub fn range(&self, range: Range<usize>) -> Range<usize> {
+        let start = self.point(range.start, false);
+        start..self.point(range.end, true).max(start)
     }
 
     /// The old offset of `offset`: as the start of a range, or its end.
@@ -319,27 +310,27 @@ impl Segment {
     }
 }
 
-impl Located for Loc {
-    fn loc(&self) -> Option<Loc> {
+impl Spanned for Span {
+    fn span(&self) -> Option<Span> {
         Some(*self)
     }
 }
 
-impl<T: Located> Located for Option<T> {
-    fn loc(&self) -> Option<Loc> {
-        self.as_ref().and_then(Located::loc)
+impl<T: Spanned> Spanned for Option<T> {
+    fn span(&self) -> Option<Span> {
+        self.as_ref().and_then(Spanned::span)
     }
 }
 
-impl<T: Located> Located for [T] {
-    fn loc(&self) -> Option<Loc> {
-        Loc::join(self.iter().map(Located::loc))
+impl<T: Spanned> Spanned for [T] {
+    fn span(&self) -> Option<Span> {
+        Span::join(self.iter().map(Spanned::span))
     }
 }
 
-impl<T: Located> Located for Vec<T> {
-    fn loc(&self) -> Option<Loc> {
-        self.as_slice().loc()
+impl<T: Spanned> Spanned for Vec<T> {
+    fn span(&self) -> Option<Span> {
+        self.as_slice().span()
     }
 }
 
@@ -348,19 +339,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spans_of_slices_of_the_text() {
-        let source = SourceText::new(Origin::Stdin, Rc::from("echo a\nfi b\n"), 3);
-        let fi = &source.text[7..9];
+    fn ranges_of_spans_of_the_text() {
+        let id = SourceId::fresh();
+        let source = SourceText::new(Origin::Stdin, id, Rc::from("echo a\nfi b\n"), 3);
 
-        assert_eq!(source.span(Loc::of(fi)), Some(Span { start: 7, end: 9 }));
+        assert_eq!(source.range(Span::new(id, 7, 9)), Some(7..9));
+        assert_eq!(source.range(Span::new(id, 7, 99)), None);
     }
 
     #[test]
-    fn another_text_has_no_span() {
-        let source = SourceText::new(Origin::Stdin, Rc::from("echo a\n"), 1);
-        let other = String::from("echo a\n");
+    fn another_text_has_no_range() {
+        let source = SourceText::new(Origin::Stdin, SourceId::fresh(), Rc::from("echo a\n"), 1);
 
-        assert_eq!(source.span(Loc::of(&other[0..4])), None);
+        assert_eq!(source.range(Span::new(SourceId::fresh(), 0, 4)), None);
     }
 
     #[test]
@@ -369,13 +360,12 @@ mod tests {
         let mut map = OffsetMap::identity("ll /x".len());
         map.replace(0, 2, "ls -l".len());
 
-        let span = |start, end| map.span(Span { start, end });
         // `/x`, after the value.
-        assert_eq!(span(6, 8), Span { start: 3, end: 5 });
+        assert_eq!(map.range(6..8), 3..5);
         // `-l`, inside the value: the alias word.
-        assert_eq!(span(3, 5), Span { start: 0, end: 2 });
+        assert_eq!(map.range(3..5), 0..2);
         // The whole command.
-        assert_eq!(span(0, 8), Span { start: 0, end: 5 });
+        assert_eq!(map.range(0..8), 0..5);
     }
 
     #[test]
@@ -385,27 +375,22 @@ mod tests {
         map.replace(0, 1, "b y".len());
         map.replace(0, 1, "c z".len());
 
-        assert_eq!(
-            map.span(Span { start: 0, end: 3 }),
-            Span { start: 0, end: 1 }
-        );
-        assert_eq!(
-            map.span(Span { start: 6, end: 7 }),
-            Span { start: 2, end: 3 }
-        );
+        assert_eq!(map.range(0..3), 0..1);
+        assert_eq!(map.range(6..7), 2..3);
     }
 
     #[test]
-    fn locs_join_and_widen() {
-        let text = "a 'b' c";
-        let a = Loc::of(&text[0..1]);
-        let b = Loc::of(&text[3..4]).widen(1, 1);
-        let source = SourceText::new(Origin::Stdin, Rc::from(text), 1);
-        let joined = Loc::join([Some(a), None, Some(b)]).unwrap();
+    fn spans_join_and_widen() {
+        let id = SourceId::fresh();
+        let a = Span::new(id, 0, 1);
+        let b = Span::new(id, 3, 4).widen(1, 1);
+        let other = Span::new(SourceId::fresh(), 9, 10);
 
-        // `source` owns another copy: compare through offsets of `text`.
-        let base = text.as_ptr() as usize;
-        assert_eq!((joined.start - base, joined.end - base), (0, 5));
-        assert_eq!(source.span(joined), None);
+        assert_eq!(
+            Span::join([Some(a), None, Some(b)]),
+            Some(Span::new(id, 0, 5))
+        );
+        // A span of another text is left out.
+        assert_eq!(a.to(other), a);
     }
 }

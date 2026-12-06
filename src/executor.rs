@@ -9,7 +9,7 @@ use crate::{
     lines::Lines,
     nix::{self, ForkResult, Pid, SigHandler, Signal, close, dup2_raw},
     shell::{JOB_CONTROL_SIGNALS, ReadonlyError, Shell, ShellOption, TrapAction, TrapCondition},
-    source::{Loc, Located, Origin, SourceText},
+    source::{Origin, SourceText, Span, Spanned},
     syntax::*,
     tokenizer::{BufTokenizer, Tokenizer},
     waiter::{WaitResult, Waiter},
@@ -459,19 +459,19 @@ enum Redirection {
         noclobber: bool,
         /// Where its word is, for the diagnostic of a file that can't be
         /// opened.
-        loc: Option<Loc>,
+        span: Option<Span>,
     },
     /// `fd>&src`, `fd<&src`
     Dup {
         fd: RawFd,
         src: RawFd,
-        loc: Option<Loc>,
+        span: Option<Span>,
     },
     /// `fd<<word`: the expanded body, which the command reads from `fd`.
     Here {
         fd: RawFd,
         body: String,
-        loc: Option<Loc>,
+        span: Option<Span>,
     },
     /// `fd>&-`, `fd<&-`
     Close { fd: RawFd },
@@ -482,9 +482,9 @@ enum Redirection {
 struct SimpleCommand {
     program: String,
     /// Where the word that gave `program` is: what "command not found" marks.
-    name_loc: Option<Loc>,
+    name_span: Option<Span>,
     /// Where the whole command is: what a built-in's error marks.
-    loc: Option<Loc>,
+    span: Option<Span>,
     arguments: Vec<String>,
     redirections: Vec<Redirection>,
     /// The `VAR=x` prefixes: name and expanded value.
@@ -604,11 +604,11 @@ impl RedirectController {
                 kind,
                 path,
                 noclobber,
-                loc,
+                span,
             } => {
                 let file = self
                     .open(*kind, path, *noclobber)
-                    .map_err(|e| Error::from(e).at(loc, ""))?;
+                    .map_err(|e| Error::from(e).at(span, ""))?;
                 let dst = *fd;
 
                 self.ops.push(RedirectOp::Dup {
@@ -618,7 +618,7 @@ impl RedirectController {
                 self.files.push(file);
                 self.redirected.insert(dst, true);
             }
-            &Redirection::Dup { fd, src, loc } => {
+            &Redirection::Dup { fd, src, span } => {
                 // Either opened by an earlier redirection of this command, or
                 // inherited from the shell, but not one of the shell's own fds.
                 // The opened files are above `floor`, so `src` can't be one of them.
@@ -629,16 +629,16 @@ impl RedirectController {
                     .unwrap_or_else(|| nix::is_valid_fd(src) && !self.internal.contains(&src));
                 if !is_open {
                     return Err(Error::from(RedirectError::BadFd(src))
-                        .at(&loc, "not an open file descriptor"));
+                        .at(&span, "not an open file descriptor"));
                 }
 
                 self.ops.push(RedirectOp::Dup { src, dst: fd });
                 self.redirected.insert(fd, true);
             }
-            Redirection::Here { fd, body, loc } => {
+            Redirection::Here { fd, body, span } => {
                 let file = self
                     .here_document(body)
-                    .map_err(|e| Error::from(e).at(loc, ""))?;
+                    .map_err(|e| Error::from(e).at(span, ""))?;
                 let dst = *fd;
 
                 self.ops.push(RedirectOp::Dup {
@@ -1136,7 +1136,7 @@ impl Executor {
                 args: &args,
                 shell: &mut shell,
                 jobs: &mut self.jobs,
-                loc: cmd.loc,
+                span: cmd.span,
             };
 
             builtin::run(def.run, bi)
@@ -1250,7 +1250,7 @@ impl Executor {
         if cmd.default_path && cmd.resolved.is_none() && !cmd.program.contains('/') {
             let missing = io::Error::from(io::ErrorKind::NotFound);
             return self.command_error(
-                Error::spawn(&cmd.program, &missing).at(&cmd.name_loc, ""),
+                Error::spawn(&cmd.program, &missing).at(&cmd.name_span, ""),
                 false,
             );
         }
@@ -1349,7 +1349,7 @@ impl Executor {
             Ok(child) => child,
             Err(e) => {
                 return self
-                    .command_error(Error::spawn(&cmd.program, &e).at(&cmd.name_loc, ""), false);
+                    .command_error(Error::spawn(&cmd.program, &e).at(&cmd.name_span, ""), false);
             }
         };
         let pid = Pid::from_raw(child.id() as i32);
@@ -1961,19 +1961,19 @@ impl Executor {
         redirects
             .iter()
             .map(|redirect| {
-                let loc = redirect.loc();
-                self.expand_redirect(redirect, loc)
-                    .map_err(|e| e.at(&loc, ""))
+                let span = redirect.span();
+                self.expand_redirect(redirect, span)
+                    .map_err(|e| e.at(&span, ""))
             })
             .collect()
     }
 
     /// One redirection of [`expand_redirects`](Self::expand_redirects), its
-    /// word at `loc`.
+    /// word at `span`.
     fn expand_redirect(
         &mut self,
         redirect: &Redirect,
-        loc: Option<Loc>,
+        span: Option<Span>,
     ) -> Result<Redirection, Error> {
         match redirect {
             Redirect::FileRedirect(file) => Ok(Redirection::File {
@@ -1981,12 +1981,12 @@ impl Executor {
                 kind: file.file_kind,
                 path: self.redirect_target(&file.filename)?,
                 noclobber: self.shell.has_option(ShellOption::Noclobber),
-                loc,
+                span,
             }),
             Redirect::Here(here) => Ok(Redirection::Here {
                 fd: here.fd,
                 body: expansion::heredoc(here, self)?,
-                loc,
+                span,
             }),
             Redirect::Dup(dup) => {
                 let target = self.redirect_target(&dup.target)?;
@@ -1999,10 +1999,10 @@ impl Executor {
                     Ok(src) if digits => Ok(Redirection::Dup {
                         fd: dup.fd,
                         src,
-                        loc,
+                        span,
                     }),
                     _ => Err(Error::from(RedirectError::BadTarget(target))
-                        .at(&loc, "neither a file descriptor nor `-`")),
+                        .at(&span, "neither a file descriptor nor `-`")),
                 }
             }
         }
@@ -2101,12 +2101,12 @@ impl Executor {
         Ok(Some(SimpleCommand {
             program,
             // The word that names the utility, unless `command` came first.
-            name_loc: if skip == 0 {
-                cmd.program.loc()
+            name_span: if skip == 0 {
+                cmd.program.span()
             } else {
-                cmd.loc()
+                cmd.span()
             },
-            loc: cmd.loc(),
+            span: cmd.span(),
             arguments: fields.collect(),
             redirections,
             envs,
@@ -2146,7 +2146,7 @@ impl Executor {
                     .find_map(|(name, _)| self.shell.env.check_assignable(name).err());
                 match readonly {
                     Some(e) => {
-                        self.command_error(Error::from(e).at(&cmd.loc, ""), state.in_pipeline)
+                        self.command_error(Error::from(e).at(&cmd.span, ""), state.in_pipeline)
                     }
                     None => self.simple_command(&cmd, state),
                 }
@@ -2263,9 +2263,10 @@ impl Executor {
     /// Parse the text of a function body (printed back by `Display`) and run
     /// it, without the dump of the syntax tree `execute_lines` does.
     fn run_text(&mut self, text: &Rc<str>, name: &str) -> ExecStatus {
-        let tokenizer = BufTokenizer::from_text(text);
-        // The same text, not a copy: the marks of an error are addresses in it.
-        let source = SourceText::new(Origin::Function(name.to_string()), Rc::clone(text), 1);
+        let lines = Lines::new(text);
+        let origin = Origin::Function(name.to_string());
+        let source = SourceText::new(origin, lines.id(), Rc::clone(text), 1);
+        let tokenizer = BufTokenizer::from_lines(lines);
 
         match SyntaxTree::parse(&tokenizer) {
             Ok(program) => {
@@ -2841,16 +2842,23 @@ impl Executor {
         // command doesn't see the aliases defined by one read with it.
         let substituted = alias::substitute(&self.shell.aliases, input.concat(), !more_input);
         let text: Rc<str> = Rc::from(substituted.text);
-        let source = match substituted.written {
-            Some((written, map)) => {
-                SourceText::rewritten(origin, Rc::clone(&text), first_line, Rc::from(written), map)
-            }
-            None => SourceText::new(origin, Rc::clone(&text), first_line),
-        };
         // Without more input, a here-document still open at the end ends
         // there (dash warns and goes on, as does this one, without the
         // warning).
-        let tokenizer = BufTokenizer::from_lines(Lines::new(&text).final_input(!more_input));
+        let lines = Lines::new(&text).final_input(!more_input);
+        let id = lines.id();
+        let source = match substituted.written {
+            Some((written, map)) => SourceText::rewritten(
+                origin,
+                id,
+                Rc::clone(&text),
+                first_line,
+                Rc::from(written),
+                map,
+            ),
+            None => SourceText::new(origin, id, Rc::clone(&text), first_line),
+        };
+        let tokenizer = BufTokenizer::from_lines(lines);
 
         if tokenizer.next_is_eof() {
             return Ok(Some(ExecStatus::SUCCESS));
@@ -2864,7 +2872,7 @@ impl Executor {
             Err(error) => {
                 // At the end of the input when no token says where: after its
                 // last character.
-                let end = Loc::of(&text[text.trim_end().len()..text.trim_end().len()]);
+                let end = Span::new(id, text.trim_end().len(), text.trim_end().len());
                 return Err(Error::from(error)
                     .at(&end, "the input ends here")
                     .in_source(&source));

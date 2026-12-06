@@ -9,7 +9,7 @@ use regex::Regex;
 use crate::{
     alias::Aliases,
     lines::Lines,
-    source::{Loc, Located, SourceId},
+    source::{SourceId, Span},
 };
 
 /// The kinds of tokens. Most are the operators of POSIX §2.3/§2.10.1; a word is
@@ -186,14 +186,14 @@ struct ParseTrace {
     /// Some attempt asked for a token after the last one of the input.
     reached_end: Cell<bool>,
     /// Some `${...}` is malformed (not just unfinished).
-    bad_substitution: Cell<Option<Loc>>,
+    bad_substitution: Cell<Option<Span>>,
     /// The alias substitution this parse is looking for (see `alias`).
     aliases: RefCell<Option<Aliases>>,
     /// The furthest place where an attempt failed: where the syntax error is.
     failure: RefCell<Option<Failure>>,
     /// The constructs the parser is inside of (`if`, a quote...), the
     /// innermost last: what an input that ends too early leaves open.
-    open: RefCell<Vec<(Loc, &'static str)>>,
+    open: RefCell<Vec<(Span, &'static str)>>,
 }
 
 /// Where the parser gave up: the furthest token an attempt could not take,
@@ -204,7 +204,7 @@ struct ParseTrace {
 pub struct Failure {
     /// Where the token is (`None` at the end of the input, when no token
     /// says where: a here-document without its delimiter line).
-    pub loc: Option<Loc>,
+    pub span: Option<Span>,
     /// The token is the end of the input.
     pub at_end: bool,
     /// The token as written.
@@ -214,7 +214,7 @@ pub struct Failure {
     pub expected: Vec<String>,
     /// At the end: the innermost construct still open there (its opening
     /// word or character, and what it is).
-    pub open: Option<(Loc, &'static str)>,
+    pub open: Option<(Span, &'static str)>,
 }
 
 /// The tokenizer of the whole input, line by line.
@@ -244,7 +244,7 @@ pub trait Tokenizer<'a>: Iterator<Item = Token<'a>> + Clone {
     fn word_continues(&self) {}
 
     /// Record that a `${...}` is malformed, for the error message.
-    fn note_bad_substitution(&self, _at: Loc) {}
+    fn note_bad_substitution(&self, _at: Span) {}
 
     /// An attempt could not take `token`, where it looked for `expected` (when
     /// it is worth saying): kept when no attempt failed further.
@@ -255,7 +255,7 @@ pub trait Tokenizer<'a>: Iterator<Item = Token<'a>> + Clone {
 
     /// The parser starts to read a construct that something must close (an
     /// `if`, a quote): `what` it is, opened at `at`. Until `leave_construct`.
-    fn enter_construct(&self, _at: Loc, _what: &'static str) {}
+    fn enter_construct(&self, _at: Span, _what: &'static str) {}
 
     /// The parser is done with the innermost construct it entered.
     fn leave_construct(&self) {}
@@ -266,14 +266,15 @@ pub trait Tokenizer<'a>: Iterator<Item = Token<'a>> + Clone {
     }
 
     /// The `${` of a `${...}` recorded as malformed.
-    fn bad_substitution(&self) -> Option<Loc> {
+    fn bad_substitution(&self) -> Option<Span> {
         None
     }
 
-    /// The parser found `word`, one unquoted literal, where a command name goes
+    /// The parser found `word`, the token of a word of one unquoted literal,
+    /// where a command name goes
     /// (`command`) or among the arguments of a command: a tokenizer that looks
     /// for the aliases to substitute (§2.3.1) notes it.
-    fn alias_word(&self, _word: &str, _command: bool) {}
+    fn alias_word(&self, _word: &Token<'a>, _command: bool) {}
 
     /// Read the body of a here-document (§2.7.4): the lines after the current
     /// one (and after the bodies already read for it) up to the one that is
@@ -573,7 +574,7 @@ impl ParseTrace {
             if failure.at_end {
                 usize::MAX
             } else {
-                failure.loc.map_or(0, Loc::start)
+                failure.span.map_or(0, |span| span.start)
             }
         };
 
@@ -587,7 +588,7 @@ impl ParseTrace {
                     }
                 }
                 // The innermost construct any attempt left open.
-                let start = |open: &Option<(Loc, &str)>| open.map(|(loc, _)| loc.start());
+                let start = |open: &Option<(Span, &str)>| open.map(|(span, _)| span.start);
                 if start(&failure.open) > start(&old.open) {
                     old.open = failure.open;
                 }
@@ -597,12 +598,17 @@ impl ParseTrace {
     }
 
     /// The innermost construct the parser is inside of.
-    fn innermost(&self) -> Option<(Loc, &'static str)> {
+    fn innermost(&self) -> Option<(Span, &'static str)> {
         self.open.borrow().last().copied()
     }
 }
 
 impl<'a> Token<'a> {
+    /// Where the token is in its text.
+    pub fn span(&self) -> Span {
+        Span::new(self.source, self.start, self.end)
+    }
+
     /// The text of the token after quote removal (§2.2).
     pub fn text(&self) -> String {
         match self.t_type {
@@ -647,6 +653,7 @@ fn unescape(value: &str, escapes: impl Fn(char) -> bool) -> String {
 
 impl<'a> UnbufferedTokenizer<'a> {
     /// The tokenizer of `input`, as one line, a text of its own.
+    #[cfg(test)]
     pub fn new(input: &'a str) -> Self {
         Self::within(input, SourceId::fresh(), 0)
     }
@@ -1017,9 +1024,9 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
         self.state.borrow().inner_tokenizer.word_continues();
     }
 
-    fn alias_word(&self, word: &str, command: bool) {
+    fn alias_word(&self, word: &Token<'a>, command: bool) {
         if let Some(aliases) = &*self.trace.aliases.borrow() {
-            aliases.word(word, command);
+            aliases.word(word.value, word.start, command);
         }
     }
 
@@ -1027,14 +1034,14 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
         self.trace.reached_end.get()
     }
 
-    fn note_bad_substitution(&self, at: Loc) {
+    fn note_bad_substitution(&self, at: Span) {
         self.trace.bad_substitution.set(Some(at));
     }
 
     fn note_failure(&self, token: &Token<'a>, expected: Option<String>) {
         let at_end = token.t_type == TokenType::Eof;
         self.trace.fail(Failure {
-            loc: token.loc(),
+            span: Some(token.span()),
             at_end,
             text: token.value.to_string(),
             expected: expected.into_iter().collect(),
@@ -1044,7 +1051,7 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
 
     fn note_failure_at_end(&self) {
         self.trace.fail(Failure {
-            loc: None,
+            span: None,
             at_end: true,
             text: String::new(),
             expected: Vec::new(),
@@ -1052,7 +1059,7 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
         });
     }
 
-    fn enter_construct(&self, at: Loc, what: &'static str) {
+    fn enter_construct(&self, at: Span, what: &'static str) {
         self.trace.open.borrow_mut().push((at, what));
     }
 
@@ -1064,7 +1071,7 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
         self.trace.failure.borrow().clone()
     }
 
-    fn bad_substitution(&self) -> Option<Loc> {
+    fn bad_substitution(&self) -> Option<Span> {
         self.trace.bad_substitution.get()
     }
 

@@ -34,9 +34,6 @@ pub struct Aliases(Rc<RefCell<State>>);
 #[derive(Debug)]
 struct State {
     table: BTreeMap<String, String>,
-    /// Where the input being parsed starts in memory: the tokens are slices of
-    /// it, so a token's offset is its address less this.
-    base: usize,
     /// The values already substituted, as ranges of the current text.
     active: Vec<Active>,
     /// Offsets of the words that are checked although they are not command
@@ -75,23 +72,21 @@ struct Pending {
 }
 
 impl Aliases {
-    fn new(table: &BTreeMap<String, String>, text: &str) -> Self {
+    fn new(table: &BTreeMap<String, String>) -> Self {
         Self(Rc::new(RefCell::new(State {
             table: table.clone(),
-            base: text.as_ptr() as usize,
             active: Vec::new(),
             eligible: Vec::new(),
             pending: None,
         })))
     }
 
-    /// The parser found `word`, one unquoted literal of the input, where a
-    /// command name goes (`command`) or among the arguments. If it is an alias
-    /// that is to be substituted, remember it; the parse goes on, it is thrown
-    /// away.
-    pub fn word(&self, word: &str, command: bool) {
+    /// The parser found `word`, one unquoted literal of the input `start`
+    /// bytes in, where a command name goes (`command`) or among the arguments.
+    /// If it is an alias that is to be substituted, remember it; the parse
+    /// goes on, it is thrown away.
+    pub fn word(&self, word: &str, start: usize, command: bool) {
         let mut state = self.0.borrow_mut();
-        let start = (word.as_ptr() as usize).wrapping_sub(state.base);
         let end = start + word.len();
 
         if !command && !state.eligible.contains(&start) {
@@ -167,11 +162,6 @@ impl Aliases {
 
         result
     }
-
-    /// Where the new text starts in memory, for the next round.
-    fn rebase(&self, text: &str) {
-        self.0.borrow_mut().base = text.as_ptr() as usize;
-    }
 }
 
 /// `text` with the aliases of `table` substituted. `final_input` is how the
@@ -190,9 +180,8 @@ pub fn substitute(
 
     let mut text = text;
     let mut written: Option<(String, OffsetMap)> = None;
-    let aliases = Aliases::new(table, &text);
+    let aliases = Aliases::new(table);
     for _ in 0..LIMIT {
-        aliases.rebase(&text);
         let pending = {
             let tokenizer = BufTokenizer::from_lines(Lines::new(&text).final_input(final_input));
             tokenizer.set_aliases(aliases.clone());

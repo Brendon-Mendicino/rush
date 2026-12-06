@@ -131,7 +131,7 @@ fn expand_part(
         // The error is about this `${...}`, rather than the whole word.
         WordPart::Param(expansion) => {
             return parameter::expand(expansion, quoted, host)
-                .map_err(|e| e.at(&expansion.loc, ""));
+                .map_err(|e| e.at(&expansion.span, ""));
         }
         WordPart::CmdSub(cmdsub) => {
             let output = substitute(Substitution::List(cmdsub), host);

@@ -45,14 +45,14 @@
 //! error's own: 1, 2 for a syntax error and for what a built-in says (usage),
 //! 126 and 127 for a program that can't be run.
 
-use std::{fmt, io, io::Write, os::fd::RawFd, rc::Rc};
+use std::{fmt, io, io::Write, ops::Range, os::fd::RawFd, rc::Rc};
 
 use crate::{
     diagnostic,
     job::JobIdError,
     nix,
     shell::ReadonlyError,
-    source::{Loc, Located, SourceText, Span},
+    source::{SourceText, Span, Spanned},
     syntax::ParseError,
     tokenizer::Failure,
 };
@@ -132,7 +132,7 @@ pub struct Error {
     command: Option<String>,
     body: Body,
     /// What in the source it is about, for the rich diagnostic (see
-    /// `diagnostic`): set by whoever knows, the innermost first. A [`Loc`] is
+    /// `diagnostic`): set by whoever knows, the innermost first. A [`Span`] is
     /// resolved when the error is reported: against `source`, or the texts
     /// the executor is running (`diagnostic::enter`).
     marks: Vec<Mark>,
@@ -144,7 +144,7 @@ pub struct Error {
 /// A part of the source an error is about, not resolved yet.
 #[derive(Debug, Clone)]
 struct Mark {
-    loc: Loc,
+    span: Span,
     message: String,
     primary: bool,
 }
@@ -161,7 +161,8 @@ pub struct Location {
 /// the others, with a message (may be empty).
 #[derive(Debug, Clone)]
 pub struct Label {
-    pub span: Span,
+    /// Where it goes in the text as written.
+    pub range: Range<usize>,
     pub message: String,
     pub primary: bool,
 }
@@ -259,14 +260,14 @@ impl Error {
     /// The same error, about `node` with `label` under it, unless it already
     /// says what it is about (the innermost place wins: the `${u?}` in a word,
     /// rather than the word). Nothing changes for a node without text.
-    pub fn at(mut self, node: &impl Located, label: impl Into<String>) -> Self {
+    pub fn at(mut self, node: &impl Spanned, label: impl Into<String>) -> Self {
         if !self.marks.iter().any(|mark| mark.primary)
-            && let Some(loc) = node.loc()
+            && let Some(span) = node.span()
         {
             self.marks.insert(
                 0,
                 Mark {
-                    loc,
+                    span,
                     message: label.into(),
                     primary: true,
                 },
@@ -276,10 +277,10 @@ impl Error {
     }
 
     /// The same error with another mark, `---` under `node`.
-    pub fn secondary(mut self, node: &impl Located, label: impl Into<String>) -> Self {
-        if let Some(loc) = node.loc() {
+    pub fn secondary(mut self, node: &impl Spanned, label: impl Into<String>) -> Self {
+        if let Some(span) = node.span() {
             self.marks.push(Mark {
-                loc,
+                span,
                 message: label.into(),
                 primary: false,
             });
@@ -298,14 +299,14 @@ impl Error {
         let primary = self.marks.iter().find(|mark| mark.primary)?;
         let source = match &self.source {
             Some(source) => Rc::clone(source),
-            None => diagnostic::source_of(primary.loc)?,
+            None => diagnostic::source_of(primary.span)?,
         };
         let labels = self
             .marks
             .iter()
             .filter_map(|mark| {
                 Some(Label {
-                    span: source.span(mark.loc)?,
+                    range: source.range(mark.span)?,
                     message: mark.message.clone(),
                     primary: mark.primary,
                 })
@@ -497,7 +498,7 @@ impl From<ParseError> for Error {
             ParseError::BadSubstitution(at) => error.at(&at, "not a parameter expansion"),
             ParseError::Incomplete(failure) | ParseError::Unexpected(failure) => match failure {
                 Some(failure) => {
-                    let error = error.at(&failure.loc, failure_label(&failure));
+                    let error = error.at(&failure.span, failure_label(&failure));
                     match failure.open {
                         Some((at, what)) => {
                             error.secondary(&at, format!("this {what} is never closed"))

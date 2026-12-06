@@ -28,7 +28,7 @@ use annotate_snippets::{AnnotationKind, Group, Level, Renderer, Snippet};
 use crate::{
     error::Error,
     nix,
-    source::{Loc, SourceText},
+    source::{SourceText, Span},
 };
 
 /// The format errors are written in: the one-line POSIX one, until the
@@ -62,13 +62,13 @@ pub fn enter(source: &Rc<SourceText>) -> SourceGuard {
     SourceGuard(())
 }
 
-/// The innermost text being run that holds `loc`.
-pub fn source_of(loc: Loc) -> Option<Rc<SourceText>> {
+/// The innermost text being run that holds `span`.
+pub fn source_of(span: Span) -> Option<Rc<SourceText>> {
     SOURCES.with_borrow(|sources| {
         sources
             .iter()
             .rev()
-            .find(|source| source.span(loc).is_some())
+            .find(|source| source.range(span).is_some())
             .cloned()
     })
 }
@@ -104,7 +104,7 @@ pub fn render(error: &Error, color: bool) -> String {
             } else {
                 AnnotationKind::Context
             };
-            let annotation = kind.span(label.span.range());
+            let annotation = kind.span(label.range.clone());
             if label.message.is_empty() {
                 annotation
             } else {
