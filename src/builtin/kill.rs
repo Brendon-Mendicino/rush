@@ -79,7 +79,7 @@ pub fn kill(bi: &mut Builtin) -> BuiltinResult {
         return Err(Error::new(2, USAGE));
     }
 
-    bi.jobs.update_status();
+    bi.jobs.update_status(&bi.shell.diagnostics);
 
     let mut status = Status::SUCCESS;
     for operand in operands {

@@ -1,7 +1,7 @@
 use crate::{
     alias,
     builtin::{self, Builtin, BuiltinDef, Kind, Status, lookup},
-    diagnostic,
+    diagnostic::Diagnostics,
     error::{Error, RedirectContext, RedirectError, Scope},
     expansion::{self, Host, Substitution},
     invocation::{Invocation, Source},
@@ -939,7 +939,7 @@ impl Executor {
     /// Run the shell as invoked: a script, a `-c` string or the standard input,
     /// to the end. The result is the shell's exit status, the one of its last
     /// command (`$?`).
-    pub fn start(invocation: Invocation) -> i32 {
+    pub fn start(invocation: Invocation, diagnostics: &Diagnostics) -> i32 {
         let (input, command, origin) = match invocation.source {
             Source::Stdin => (Input::Stdin, None, Origin::Stdin),
             Source::Command(command) => (
@@ -950,7 +950,7 @@ impl Executor {
             Source::Script(path) => match Input::script(&path) {
                 Ok(input) => (input, None, Origin::Script(path)),
                 Err(error) => {
-                    error.eprint();
+                    diagnostics.eprint(&error);
                     return error.status();
                 }
             },
@@ -982,11 +982,9 @@ impl Executor {
         // off and the shell goes on.
         for (opt, on) in invocation.options {
             if let Err(message) = executor.shell.set_option(opt, on) {
-                Error::from(message).eprint();
+                executor.shell.diagnostics.eprint(&Error::from(message));
             }
         }
-        // `POSIXLY_CORRECT` turned the option on without `set_option`.
-        crate::diagnostic::set_posix(executor.shell.posix());
 
         // `HISTFILE`: the history of the earlier sessions.
         if executor.shell.is_interactive
@@ -1120,26 +1118,27 @@ impl Executor {
         let mut stdout = io::stdout();
         let mut stderr = io::stderr();
 
-        let result = {
-            // Restored when the block ends, before the result is carried out:
-            // the shell code of `eval` doesn't see a regular built-in's prefixes.
-            let scope = self.scope(false);
-            let mut shell = match self.shell.set_temporarily(temporary) {
-                Ok(shell) => shell,
-                Err(e) => return Self::fail(e.into(), scope),
-            };
-
-            let bi = Builtin {
-                stdin: &mut stdin,
-                stdout: &mut stdout,
-                stderr: &mut stderr,
-                args: &args,
-                shell: &mut shell,
-                jobs: &mut self.jobs,
-                span: cmd.span,
-            };
-
-            builtin::run(def.run, bi)
+        // The prefixes are restored when the guard drops, before the result
+        // is carried out: the shell code of `eval` doesn't see a regular
+        // built-in's prefixes.
+        let result = match self.shell.set_temporarily(temporary) {
+            Ok(mut shell) => Ok(builtin::run(
+                def.run,
+                Builtin {
+                    stdin: &mut stdin,
+                    stdout: &mut stdout,
+                    stderr: &mut stderr,
+                    args: &args,
+                    shell: &mut shell,
+                    jobs: &mut self.jobs,
+                    span: cmd.span,
+                },
+            )),
+            Err(e) => Err(e),
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(e) => return self.handle(e.into(), false),
         };
 
         // What failed is an error of this utility, a special built-in's unless
@@ -1204,15 +1203,8 @@ impl Executor {
     /// A forked child is never interactive, so there it ends the child and the
     /// shell that started it goes on.
     fn handle(&self, error: Error, in_child: bool) -> ExecStatus {
-        Self::fail(error, self.scope(in_child))
-    }
-
-    /// [`handle`](Self::handle) as an associated function, for the callers
-    /// that hold a borrow of the shell (`TempVarsGuard`): they take the
-    /// [`scope`](Self::scope) first.
-    fn fail(error: Error, scope: Scope) -> ExecStatus {
-        error.eprint();
-        Self::outcome(&error, scope)
+        self.shell.diagnostics.eprint(&error);
+        Self::outcome(&error, self.scope(in_child))
     }
 
     /// The consequence of an error that is already reported (a built-in
@@ -1467,7 +1459,7 @@ impl Executor {
             Output::Pipe => match io::pipe() {
                 Ok((reader, writer)) => (Some(OwnedFd::from(reader)), Some(OwnedFd::from(writer))),
                 Err(e) => {
-                    Error::system("pipe", &e).eprint();
+                    self.shell.diagnostics.eprint(&Error::system("pipe", &e));
                     return CommandRun::Done(ExecStatus::FAILURE);
                 }
             },
@@ -1505,7 +1497,7 @@ impl Executor {
             }
             Ok(ForkResult::Parent(pid)) => pid,
             Err(e) => {
-                Error::system("fork", &e).eprint();
+                self.shell.diagnostics.eprint(&Error::system("fork", &e));
                 return CommandRun::Done(ExecStatus::FAILURE);
             }
         };
@@ -1521,10 +1513,10 @@ impl Executor {
             match nix::setpgid(pid, pgid) {
                 // The child already exited: it set its group itself.
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(e) => {
-                    Error::system(format!("setpgid({}, {})", pid.as_raw(), pgid.as_raw()), &e)
-                        .eprint()
-                }
+                Err(e) => self.shell.diagnostics.eprint(&Error::system(
+                    format!("setpgid({}, {})", pid.as_raw(), pgid.as_raw()),
+                    &e,
+                )),
                 Ok(()) => {}
             }
 
@@ -1532,7 +1524,9 @@ impl Executor {
                 && spawn_type != SpawnType::Async
                 && let Err(e) = nix::tcsetpgrp(self.shell.terminal, pgid)
             {
-                Error::system(format!("tcsetpgrp({})", pgid.as_raw()), &e).eprint();
+                self.shell
+                    .diagnostics
+                    .eprint(&Error::system(format!("tcsetpgrp({})", pgid.as_raw()), &e));
             }
 
             pgid
@@ -1608,13 +1602,13 @@ impl Executor {
             if let Some(fd) = fd
                 && let Err(e) = dup2_raw(fd.as_raw_fd(), target)
             {
-                Error::system("dup2", &e).eprint();
+                self.shell.diagnostics.eprint(&Error::system("dup2", &e));
                 nix::_exit(1);
             }
         }
 
         if let Err(e) = redirect_controller.get_applyer().apply() {
-            Error::from(e).eprint();
+            self.shell.diagnostics.eprint(&Error::from(e));
             nix::_exit(1);
         }
         // Close the original files: the child does not exec, close-on-exec
@@ -1908,7 +1902,7 @@ impl Executor {
         let (mut reader, writer) = match io::pipe() {
             Ok(pipe) => pipe,
             Err(e) => {
-                Error::system("pipe", &e).eprint();
+                self.shell.diagnostics.eprint(&Error::system("pipe", &e));
                 self.cmdsub_status = Some(ExecStatus::FAILURE);
                 return Vec::new();
             }
@@ -1931,7 +1925,7 @@ impl Executor {
         // never exit.
         let mut output = Vec::new();
         if let Err(e) = reader.read_to_end(&mut output) {
-            Error::system("read", &e).eprint();
+            self.shell.diagnostics.eprint(&Error::system("read", &e));
         }
         drop(reader);
 
@@ -1942,7 +1936,7 @@ impl Executor {
                 match Waiter::wait_completed(JobBuilder::new().build(pgid, pid)) {
                     Ok(exit) => exit.into(),
                     Err(e) => {
-                        Error::system("wait", &e).eprint();
+                        self.shell.diagnostics.eprint(&Error::system("wait", &e));
                         ExecStatus::FAILURE
                     }
                 }
@@ -2270,7 +2264,7 @@ impl Executor {
 
         match SyntaxTree::new().parse(&tokenizer) {
             Ok(program) => {
-                let _running = diagnostic::enter(&source);
+                let _running = self.shell.diagnostics.enter(&source);
                 self.program(&program)
             }
             // It parsed when it was defined: only a bug gets here.
@@ -2539,7 +2533,7 @@ impl Executor {
                 self.job_stopped(job, sig_stop, pipeline.to_string())
             }
             Err(e) => {
-                Error::system("wait", &e).eprint();
+                self.shell.diagnostics.eprint(&Error::system("wait", &e));
                 ExecStatus::FAILURE
             }
         };
@@ -2886,7 +2880,7 @@ impl Executor {
             eprintln!("=== COMMAND BEGIN ===");
         }
 
-        let _running = diagnostic::enter(&source);
+        let _running = self.shell.diagnostics.enter(&source);
         Ok(Some(self.program(&program)))
     }
 
@@ -3004,7 +2998,7 @@ impl Executor {
     /// and `jobs`). Without job control nobody reports the completed jobs, so
     /// only `{CHILD_MAX}` of them are kept (POSIX §2.9.3.1).
     fn reap_jobs(&mut self) {
-        self.jobs.update_status();
+        self.jobs.update_status(&self.shell.diagnostics);
 
         if !self.shell.job_control() {
             self.jobs.forget_completed(nix::child_max());

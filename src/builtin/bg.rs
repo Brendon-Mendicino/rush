@@ -40,7 +40,7 @@ pub fn bg(bi: &mut Builtin) -> BuiltinResult {
         return Err("no job control".into());
     }
 
-    bi.jobs.update_status();
+    bi.jobs.update_status(&bi.shell.diagnostics);
 
     let ids: Vec<Option<&JobId>> = if args.job_ids.is_empty() {
         vec![None]

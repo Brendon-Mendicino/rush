@@ -44,7 +44,7 @@ pub(super) struct Args {
 pub fn jobs(bi: &mut Builtin) -> BuiltinResult {
     let args: Args = bi.parse()?;
 
-    bi.jobs.update_status();
+    bi.jobs.update_status(&bi.shell.diagnostics);
 
     let mut status = Status::SUCCESS;
     let numbers = if args.job_ids.is_empty() {

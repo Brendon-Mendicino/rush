@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::{
+    diagnostic::Diagnostics,
     expansion::Ifs,
     history::History,
     nix::{self, Pid, SigHandler, Signal},
@@ -200,6 +201,9 @@ pub struct Shell {
     /// `getopts`: how many characters of the argument `OPTIND` names it has
     /// already taken (`-abc` after `a`: 2); 0 at the start of an argument.
     pub getopts_offset: usize,
+    /// How errors are written (the format of `set -o posix`, kept in step by
+    /// `set_option`), and the texts being run their marks are in.
+    pub diagnostics: Diagnostics,
     /// The command history (`fc`), only filled by an interactive shell.
     pub history: History,
 }
@@ -597,6 +601,7 @@ impl Shell {
             hashed_for: None,
             functions: BTreeMap::new(),
             getopts_offset: 0,
+            diagnostics: Diagnostics::new(false),
         }
     }
 
@@ -612,7 +617,7 @@ impl Shell {
         // Like bash: `POSIXLY_CORRECT` in the environment at startup is
         // `set -o posix`.
         if self.env.get("POSIXLY_CORRECT").is_some() {
-            self.options.insert(ShellOption::Posix);
+            let _ = self.set_option(ShellOption::Posix, true);
         }
 
         // PWD: kept when it names the working directory the way `cd` would
@@ -814,7 +819,7 @@ impl Shell {
         match opt {
             ShellOption::Monitor => return self.set_monitor(on),
             ShellOption::Allexport => self.env.allexport = on,
-            ShellOption::Posix => crate::diagnostic::set_posix(on),
+            ShellOption::Posix => self.diagnostics.set_posix(on),
             _ => {}
         }
 

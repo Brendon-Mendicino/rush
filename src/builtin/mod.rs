@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     fmt::Display,
     io::{self, Read, Write},
+    os::fd::RawFd,
     sync::LazyLock,
 };
 
@@ -65,6 +66,11 @@ const ENDL: &str = "\r\n";
 
 #[cfg(not(windows))]
 const ENDL: &str = "\n";
+
+/// What a built-in's `stderr` writes to, for the colours of a diagnostic:
+/// the shell's own, or the one its redirections made in the shell process
+/// (`RedirectGuard`) or in a forked child.
+const STDERR: RawFd = libc::STDERR_FILENO;
 
 pub struct Builtin<'stream, 'args, 'arg, 'shell, 'jobs> {
     pub stdin: &'stream mut dyn Read,
@@ -148,7 +154,7 @@ pub fn run(f: FnBuiltin, mut bi: Builtin) -> Result<Status, Error> {
             Ok(()) => Ok(Status::SUCCESS),
             Err(e) => {
                 let error = Error::from(e).with_command(bi.args[0]);
-                let _ = error.report(bi.stderr);
+                let _ = bi.shell.diagnostics.report(&error, bi.stderr, STDERR);
                 Err(error)
             }
         };
@@ -173,7 +179,7 @@ pub fn run(f: FnBuiltin, mut bi: Builtin) -> Result<Status, Error> {
             Ok(Status::SUCCESS)
         }
         _ => {
-            let _ = error.report(bi.stderr);
+            let _ = bi.shell.diagnostics.report(&error, bi.stderr, STDERR);
             Err(error)
         }
     }
@@ -481,10 +487,10 @@ impl Builtin<'_, '_, '_, '_, '_> {
     /// one marks the command otherwise), without stopping the built-in: for
     /// the errors after which it goes on, and fails at the end.
     pub(self) fn report(&mut self, message: impl Display) -> io::Result<()> {
-        Error::new(1, message.to_string())
+        let error = Error::new(1, message.to_string())
             .with_command(self.args[0])
-            .at(&self.span, "")
-            .report(self.stderr)
+            .at(&self.span, "");
+        self.shell.diagnostics.report(&error, self.stderr, STDERR)
     }
 }
 
@@ -493,7 +499,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
-    use crate::shell::ShellEnv;
+    use crate::shell::{ShellEnv, ShellOption};
 
     /// A stdout that remembers how much of it was flushed.
     #[derive(Default)]
@@ -524,6 +530,8 @@ mod tests {
     /// Build the `Builtin` like the executor does, and run `f` with it.
     fn run_builtin(f: FnBuiltin, args: &[&str]) -> Output {
         let mut shell = Shell::with_env(ShellEnv::default(), "rush".into(), Vec::new());
+        // The one-line errors, like the end-to-end tests.
+        shell.set_option(ShellOption::Posix, true).unwrap();
         // TODO: for a future plan make the stdout redirect into a pipe so the shell can control
         // how to display it to the user (when in interactive mode)
         let mut stdin = io::empty();

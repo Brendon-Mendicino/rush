@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::{
+    diagnostic::Diagnostics,
     nix::{Pid, Signal},
     waiter::Waiter,
 };
@@ -288,12 +289,12 @@ impl JobTable {
 
     /// Collect, without blocking, what happened to the jobs. A job whose state
     /// changed has something to report.
-    pub fn update_status(&mut self) {
+    pub fn update_status(&mut self, diagnostics: &Diagnostics) {
         for entry in self.jobs.values_mut() {
             let before = entry.job.state();
 
             if let Err(e) = Waiter::update_status(&mut entry.job) {
-                crate::error::Error::system("wait", &e).eprint();
+                diagnostics.eprint(&crate::error::Error::system("wait", &e));
             }
 
             if entry.job.state() != before {

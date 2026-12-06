@@ -45,10 +45,9 @@
 //! error's own: 1, 2 for a syntax error and for what a built-in says (usage),
 //! 126 and 127 for a program that can't be run.
 
-use std::{fmt, io, io::Write, ops::Range, os::fd::RawFd, rc::Rc};
+use std::{fmt, io, ops::Range, os::fd::RawFd, rc::Rc};
 
 use crate::{
-    diagnostic,
     job::JobIdError,
     nix,
     shell::ReadonlyError,
@@ -133,7 +132,7 @@ pub struct Error {
     /// What in the source it is about, for the rich diagnostic (see
     /// `diagnostic`): set by whoever knows, the innermost first. A [`Span`] is
     /// resolved when the error is reported: against `source`, or the texts
-    /// the executor is running (`diagnostic::enter`).
+    /// the executor is running (`Diagnostics::enter`).
     marks: Vec<Mark>,
     /// The text the marks are in, when the error leaves it before it is
     /// reported (a syntax error).
@@ -294,11 +293,17 @@ impl Error {
         self
     }
 
-    pub fn location(&self) -> Option<Location> {
+    /// Where the error is: its marks resolved against its own source
+    /// ([`in_source`](Self::in_source)), or else the text `running` finds
+    /// for them (`Diagnostics::source_of`, the texts being run).
+    pub fn location(
+        &self,
+        running: impl FnOnce(Span) -> Option<Rc<SourceText>>,
+    ) -> Option<Location> {
         let primary = self.marks.iter().find(|mark| mark.primary)?;
         let source = match &self.source {
             Some(source) => Rc::clone(source),
-            None => diagnostic::source_of(primary.span)?,
+            None => running(primary.span)?,
         };
         let labels = self
             .marks
@@ -334,23 +339,6 @@ impl Error {
             Body::Usage(e) => Some(e),
             Body::Message(_) => None,
         }
-    }
-
-    /// Write the diagnostic: in POSIX mode `rush: [<command>: ]<message>`,
-    /// otherwise the rich one of `diagnostic::render`; what clap formats for a
-    /// usage error in both.
-    pub fn report(&self, out: &mut dyn Write) -> io::Result<()> {
-        match &self.body {
-            Body::Usage(e) => write!(out, "{e}"),
-            Body::Message(_) if diagnostic::posix() => writeln!(out, "rush: {self}"),
-            Body::Message(_) => writeln!(out, "{}", diagnostic::render(self, diagnostic::color())),
-        }
-    }
-
-    /// Write the diagnostic on the standard error, when nothing is left to do
-    /// if even that fails.
-    pub fn eprint(&self) {
-        let _ = self.report(&mut io::stderr());
     }
 
     /// What §2.8.1 says to do after the error (see the table of the module).
@@ -672,8 +660,6 @@ mod tests {
         let error = Error::new(1, "oops")
             .with_command("cd")
             .with_command("other");
-        let mut out = Vec::new();
-        error.report(&mut out).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "rush: cd: oops\n");
+        assert_eq!(error.to_string(), "cd: oops");
     }
 }

@@ -13,14 +13,15 @@
 //! ```
 //!
 //! The snippet is drawn by `annotate-snippets`, the renderer of rustc's own
-//! diagnostics; the colours are on when stderr is a terminal and `NO_COLOR`
-//! is not set.
+//! diagnostics; the colours are on when what it is written to is a terminal
+//! and `NO_COLOR` is not set.
 
 use std::{
     cell::RefCell,
     env,
+    io::{self, Write},
+    os::fd::RawFd,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 use annotate_snippets::{AnnotationKind, Group, Level, Renderer, Snippet};
@@ -31,100 +32,168 @@ use crate::{
     source::{SourceText, Span},
 };
 
-/// The format errors are written in: the one-line POSIX one, until the
-/// executor starts and sets it from the shell's `posix` option (so the unit
-/// tests, which never start a shell, see the plain messages). A process-wide
-/// flag, not a field of the shell: errors are reported from places that don't
-/// have it at hand, and a forked child keeps it like the rest of its memory.
-static POSIX: AtomicBool = AtomicBool::new(true);
-
-thread_local! {
-    /// The texts being run, the innermost last: what the marks of an error
-    /// are resolved against when it is reported (`Error::location`).
-    static SOURCES: RefCell<Vec<Rc<SourceText>>> = const { RefCell::new(Vec::new()) };
+/// What the shell writes its errors with (`Shell::diagnostics`): the format
+/// of its `posix` option, and the texts it is running, which the marks of an
+/// error are resolved against. A forked child keeps its copy, like the rest
+/// of the shell.
+#[derive(Debug)]
+pub struct Diagnostics {
+    /// The one-line POSIX format, not the rich one: kept in step with the
+    /// shell's `posix` option by `Shell::set_option`.
+    posix: bool,
+    /// `NO_COLOR` was set when the shell started (no-color.org).
+    no_color: bool,
+    /// The texts being run, the innermost last. Shared with the guards of
+    /// [`enter`](Self::enter), which hold no borrow of the shell.
+    sources: Rc<RefCell<Vec<Rc<SourceText>>>>,
 }
 
-/// The executor runs `source` while it lives: see [`enter`].
+/// The executor runs a text while it lives: see [`Diagnostics::enter`].
 #[must_use]
 #[derive(Debug)]
-pub struct SourceGuard(());
+pub struct SourceGuard {
+    sources: Rc<RefCell<Vec<Rc<SourceText>>>>,
+}
 
-impl Drop for SourceGuard {
-    fn drop(&mut self) {
-        SOURCES.with_borrow_mut(|sources| sources.pop());
+impl Diagnostics {
+    /// The errors in the POSIX format or the rich one, no text being run yet.
+    pub fn new(posix: bool) -> Self {
+        Self {
+            posix,
+            no_color: env::var_os("NO_COLOR").is_some(),
+            sources: Rc::default(),
+        }
     }
-}
 
-/// The executor starts to run `source` (a program read, an `eval` string, a
-/// function body...), until the guard is dropped.
-pub fn enter(source: &Rc<SourceText>) -> SourceGuard {
-    SOURCES.with_borrow_mut(|sources| sources.push(Rc::clone(source)));
-    SourceGuard(())
-}
+    /// Use the POSIX format (`set -o posix`) or the rich one.
+    pub fn set_posix(&mut self, on: bool) {
+        self.posix = on;
+    }
 
-/// The innermost text being run that holds `span`.
-pub fn source_of(span: Span) -> Option<Rc<SourceText>> {
-    SOURCES.with_borrow(|sources| {
-        sources
+    /// The executor starts to run `source` (a program read, an `eval` string,
+    /// a function body...), until the guard is dropped.
+    pub fn enter(&self, source: &Rc<SourceText>) -> SourceGuard {
+        self.sources.borrow_mut().push(Rc::clone(source));
+        SourceGuard {
+            sources: Rc::clone(&self.sources),
+        }
+    }
+
+    /// The innermost text being run that holds `span`.
+    pub fn source_of(&self, span: Span) -> Option<Rc<SourceText>> {
+        self.sources
+            .borrow()
             .iter()
             .rev()
             .find(|source| source.range(span).is_some())
             .cloned()
-    })
-}
-
-/// Use the POSIX format (`set -o posix`) or the rich one.
-pub fn set_posix(on: bool) {
-    POSIX.store(on, Ordering::Relaxed);
-}
-
-/// The errors are written in the POSIX format.
-pub fn posix() -> bool {
-    POSIX.load(Ordering::Relaxed)
-}
-
-/// Colours for a diagnostic: stderr is a terminal and `NO_COLOR` is not set
-/// (no-color.org).
-pub fn color() -> bool {
-    nix::isatty(libc::STDERR_FILENO) && env::var_os("NO_COLOR").is_none()
-}
-
-/// The diagnostic of an error, without the newline at the end.
-pub fn render(error: &Error, color: bool) -> String {
-    let title = error.to_string();
-    let mut group = Group::with_title(Level::ERROR.primary_title(title.as_str()));
-
-    let location = error.location();
-    if let Some(location) = &location {
-        let source = &location.source;
-        let origin = source.origin.to_string();
-        let annotations = location.labels.iter().map(|label| {
-            let kind = if label.primary {
-                AnnotationKind::Primary
-            } else {
-                AnnotationKind::Context
-            };
-            let annotation = kind.span(label.range.clone());
-            if label.message.is_empty() {
-                annotation
-            } else {
-                annotation.label(label.message.as_str())
-            }
-        });
-
-        group = group.element(
-            Snippet::source(source.shown())
-                .line_start(source.first_line)
-                .path(origin)
-                .fold(true)
-                .annotations(annotations),
-        );
     }
 
-    let renderer = if color {
-        Renderer::styled()
-    } else {
-        Renderer::plain()
-    };
-    renderer.render(&[group])
+    /// Write `error` to `out`, which writes to the file descriptor `fd` (the
+    /// colours are on when it is a terminal): in POSIX mode `rush:
+    /// [<command>: ]<message>`, otherwise the rich diagnostic; what clap
+    /// formats for a usage error in both.
+    pub fn report(&self, error: &Error, out: &mut dyn Write, fd: RawFd) -> io::Result<()> {
+        if let Some(usage) = error.usage() {
+            return write!(out, "{usage}");
+        }
+
+        if self.posix {
+            writeln!(out, "rush: {error}")
+        } else {
+            let color = !self.no_color && nix::isatty(fd);
+            writeln!(out, "{}", self.render(error, color))
+        }
+    }
+
+    /// Write `error` on the standard error, when nothing is left to do if even
+    /// that fails.
+    pub fn eprint(&self, error: &Error) {
+        let _ = self.report(error, &mut io::stderr(), libc::STDERR_FILENO);
+    }
+
+    /// The rich diagnostic of an error, without the newline at the end.
+    fn render(&self, error: &Error, color: bool) -> String {
+        let title = error.to_string();
+        let mut group = Group::with_title(Level::ERROR.primary_title(title.as_str()));
+
+        let location = error.location(|span| self.source_of(span));
+        if let Some(location) = &location {
+            let source = &location.source;
+            let origin = source.origin.to_string();
+            let annotations = location.labels.iter().map(|label| {
+                let kind = if label.primary {
+                    AnnotationKind::Primary
+                } else {
+                    AnnotationKind::Context
+                };
+                let annotation = kind.span(label.range.clone());
+                if label.message.is_empty() {
+                    annotation
+                } else {
+                    annotation.label(label.message.as_str())
+                }
+            });
+
+            group = group.element(
+                Snippet::source(source.shown())
+                    .line_start(source.first_line)
+                    .path(origin)
+                    .fold(true)
+                    .annotations(annotations),
+            );
+        }
+
+        let renderer = if color {
+            Renderer::styled()
+        } else {
+            Renderer::plain()
+        };
+        renderer.render(&[group])
+    }
+}
+
+impl Drop for SourceGuard {
+    fn drop(&mut self) {
+        self.sources.borrow_mut().pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::source::{Origin, SourceId};
+
+    use super::*;
+
+    fn report(diagnostics: &Diagnostics, error: &Error) -> String {
+        let mut out = Vec::new();
+        diagnostics.report(error, &mut out, -1).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn the_posix_format_is_one_line() {
+        let error = Error::new(1, "oops").with_command("cd");
+
+        assert_eq!(report(&Diagnostics::new(true), &error), "rush: cd: oops\n");
+    }
+
+    #[test]
+    fn marks_resolve_against_the_texts_being_run() {
+        let diagnostics = Diagnostics::new(false);
+        let id = SourceId::fresh();
+        let source = SourceText::new(Origin::Eval, id, Rc::from("echo $u\n"), 1);
+        let error = Error::new(1, "u: unset").at(&Span::new(id, 5, 7), "here");
+
+        // Not being run: no snippet.
+        assert_eq!(report(&diagnostics, &error), "error: u: unset\n");
+
+        let running = diagnostics.enter(&source);
+        let rich = report(&diagnostics, &error);
+        assert!(rich.contains("--> <eval>:1:6"), "{rich}");
+        assert!(rich.contains("^^ here"), "{rich}");
+
+        drop(running);
+        assert!(diagnostics.source_of(Span::new(id, 5, 7)).is_none());
+    }
 }

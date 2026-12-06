@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::{
+    diagnostic::Diagnostics,
     executor::Executor,
     invocation::{Invocation, USAGE},
 };
@@ -36,18 +37,19 @@ fn main() {
             .skip(1)
             .take_while(|arg| arg.starts_with(['-', '+']))
             .any(|arg| arg == "--posix");
-    diagnostic::set_posix(posix);
+    // Until the shell starts and has its own.
+    let diagnostics = Diagnostics::new(posix);
 
     let invocation = match Invocation::parse(env::args()) {
         Ok(invocation) => invocation,
         Err(message) => {
-            crate::error::Error::from(message).eprint();
+            diagnostics.eprint(&crate::error::Error::from(message));
             eprintln!("{USAGE}");
             process::exit(2);
         }
     };
 
-    let code = Executor::start(invocation);
+    let code = Executor::start(invocation, &diagnostics);
 
     let _ = io::stdout().flush();
     process::exit(code);

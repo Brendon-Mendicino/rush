@@ -40,7 +40,7 @@ pub fn fg(bi: &mut Builtin) -> BuiltinResult {
         return Err("no job control".into());
     }
 
-    bi.jobs.update_status();
+    bi.jobs.update_status(&bi.shell.diagnostics);
     let number = find_job(bi.jobs, args.job_id.as_ref())?;
 
     if let Some(entry) = bi.jobs.get(number)

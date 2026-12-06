@@ -101,7 +101,7 @@ pub fn wait(bi: &mut Builtin) -> BuiltinResult {
 fn targets(bi: &mut Builtin, operands: &[String]) -> Result<Vec<Target>, Error> {
     // Not the shell that started the jobs: nothing is its child.
     let own_children = Pid::this() == bi.shell.pid;
-    bi.jobs.update_status();
+    bi.jobs.update_status(&bi.shell.diagnostics);
 
     let mut targets = Vec::with_capacity(operands.len());
     for operand in operands {
@@ -142,7 +142,7 @@ fn run(bi: &mut Builtin, targets: &[Target], wake: &Wake) -> Result<Outcome, Err
 
     // After the handler is in place: a child that ended since the operands were
     // resolved would not wake the first sleep.
-    bi.jobs.update_status();
+    bi.jobs.update_status(&bi.shell.diagnostics);
 
     if targets.is_empty() {
         // Only the jobs of this process can be waited for.
@@ -152,7 +152,7 @@ fn run(bi: &mut Builtin, targets: &[Target], wake: &Wake) -> Result<Outcome, Err
                 return Ok(Outcome::Interrupted(status));
             }
             wake.sleep()?;
-            bi.jobs.update_status();
+            bi.jobs.update_status(&bi.shell.diagnostics);
         }
 
         // Waited for: forgotten, they are not reported any more.
@@ -180,7 +180,7 @@ fn run(bi: &mut Builtin, targets: &[Target], wake: &Wake) -> Result<Outcome, Err
                     return Ok(Outcome::Interrupted(status));
                 }
                 wake.sleep()?;
-                bi.jobs.update_status();
+                bi.jobs.update_status(&bi.shell.diagnostics);
             },
         };
     }
