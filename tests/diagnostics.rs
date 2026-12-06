@@ -181,6 +181,24 @@ fn redirection_errors_mark_their_word() {
 }
 
 #[test]
+fn an_empty_quoted_word_is_marked() {
+    let output = rush(
+        &test_dir("an_empty_quoted_word_is_marked"),
+        &["-c", "cat < ''"],
+    );
+
+    assert_eq!(
+        stderr(&output),
+        "error: : No such file or directory
+ --> <command string>:1:7
+  |
+1 | cat < ''
+  |       ^^
+"
+    );
+}
+
+#[test]
 fn a_built_in_error_marks_the_command() {
     let output = run_shell_normal("cd /nonexistent\n");
 

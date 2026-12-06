@@ -169,7 +169,7 @@ pub fn run(f: FnBuiltin, mut bi: Builtin) -> Result<Status, Error> {
     // status still tells that it failed.
     let error = match result {
         Ok(status) => return Ok(status),
-        Err(error) => error.with_command(bi.args[0]).at(&bi.span, ""),
+        Err(error) => error.with_command(bi.args[0]).at(bi.span, ""),
     };
 
     match error.usage() {
@@ -489,7 +489,7 @@ impl Builtin<'_, '_, '_, '_, '_> {
     pub(self) fn report(&mut self, message: impl Display) -> io::Result<()> {
         let error = Error::new(1, message.to_string())
             .with_command(self.args[0])
-            .at(&self.span, "");
+            .at(self.span, "");
         self.shell.diagnostics.report(&error, self.stderr, STDERR)
     }
 }

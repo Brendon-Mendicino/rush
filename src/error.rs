@@ -51,7 +51,7 @@ use crate::{
     job::JobIdError,
     nix,
     shell::ReadonlyError,
-    source::{SourceText, Span, Spanned},
+    source::{SourceText, Span},
     syntax::{Failure, ParseError},
 };
 
@@ -255,12 +255,14 @@ impl Error {
         self
     }
 
-    /// The same error, about `node` with `label` under it, unless it already
-    /// says what it is about (the innermost place wins: the `${u?}` in a word,
-    /// rather than the word). Nothing changes for a node without text.
-    pub fn at(mut self, node: &impl Spanned, label: impl Into<String>) -> Self {
+    /// The same error, about the text at `span` (a node's: `Spanned::span`)
+    /// with `label` under it, unless it already says what it is about (the
+    /// innermost place wins: the `${u?}` in a word, rather than the word).
+    /// Nothing changes without a span (a built-in run without a source, the
+    /// end of the input where no token is).
+    pub fn at(mut self, span: impl Into<Option<Span>>, label: impl Into<String>) -> Self {
         if !self.marks.iter().any(|mark| mark.primary)
-            && let Some(span) = node.span()
+            && let Some(span) = span.into()
         {
             self.marks.insert(
                 0,
@@ -274,9 +276,9 @@ impl Error {
         self
     }
 
-    /// The same error with another mark, `---` under `node`.
-    pub fn secondary(mut self, node: &impl Spanned, label: impl Into<String>) -> Self {
-        if let Some(span) = node.span() {
+    /// The same error with another mark, `---` under the text at `span`.
+    pub fn secondary(mut self, span: impl Into<Option<Span>>, label: impl Into<String>) -> Self {
+        if let Some(span) = span.into() {
             self.marks.push(Mark {
                 span,
                 message: label.into(),
@@ -482,13 +484,13 @@ impl From<ParseError> for Error {
         };
 
         match e {
-            ParseError::BadSubstitution(at) => error.at(&at, "not a parameter expansion"),
+            ParseError::BadSubstitution(at) => error.at(at, "not a parameter expansion"),
             ParseError::Incomplete(failure) | ParseError::Unexpected(failure) => match failure {
                 Some(failure) => {
-                    let error = error.at(&failure.span, failure_label(&failure));
+                    let error = error.at(failure.span, failure_label(&failure));
                     match failure.open {
                         Some((at, what)) => {
-                            error.secondary(&at, format!("this {what} is never closed"))
+                            error.secondary(at, format!("this {what} is never closed"))
                         }
                         None => error,
                     }

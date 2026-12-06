@@ -459,20 +459,12 @@ enum Redirection {
         noclobber: bool,
         /// Where its word is, for the diagnostic of a file that can't be
         /// opened.
-        span: Option<Span>,
+        span: Span,
     },
     /// `fd>&src`, `fd<&src`
-    Dup {
-        fd: RawFd,
-        src: RawFd,
-        span: Option<Span>,
-    },
+    Dup { fd: RawFd, src: RawFd, span: Span },
     /// `fd<<word`: the expanded body, which the command reads from `fd`.
-    Here {
-        fd: RawFd,
-        body: String,
-        span: Option<Span>,
-    },
+    Here { fd: RawFd, body: String, span: Span },
     /// `fd>&-`, `fd<&-`
     Close { fd: RawFd },
 }
@@ -482,9 +474,9 @@ enum Redirection {
 struct SimpleCommand {
     program: String,
     /// Where the word that gave `program` is: what "command not found" marks.
-    name_span: Option<Span>,
+    name_span: Span,
     /// Where the whole command is: what a built-in's error marks.
-    span: Option<Span>,
+    span: Span,
     arguments: Vec<String>,
     redirections: Vec<Redirection>,
     /// The `VAR=x` prefixes: name and expanded value.
@@ -608,7 +600,7 @@ impl RedirectController {
             } => {
                 let file = self
                     .open(*kind, path, *noclobber)
-                    .map_err(|e| Error::from(e).at(span, ""))?;
+                    .map_err(|e| Error::from(e).at(*span, ""))?;
                 let dst = *fd;
 
                 self.ops.push(RedirectOp::Dup {
@@ -629,7 +621,7 @@ impl RedirectController {
                     .unwrap_or_else(|| nix::is_valid_fd(src) && !self.internal.contains(&src));
                 if !is_open {
                     return Err(Error::from(RedirectError::BadFd(src))
-                        .at(&span, "not an open file descriptor"));
+                        .at(span, "not an open file descriptor"));
                 }
 
                 self.ops.push(RedirectOp::Dup { src, dst: fd });
@@ -638,7 +630,7 @@ impl RedirectController {
             Redirection::Here { fd, body, span } => {
                 let file = self
                     .here_document(body)
-                    .map_err(|e| Error::from(e).at(span, ""))?;
+                    .map_err(|e| Error::from(e).at(*span, ""))?;
                 let dst = *fd;
 
                 self.ops.push(RedirectOp::Dup {
@@ -1131,7 +1123,7 @@ impl Executor {
                     args: &args,
                     shell: &mut shell,
                     jobs: &mut self.jobs,
-                    span: cmd.span,
+                    span: Some(cmd.span),
                 },
             )),
             Err(e) => Err(e),
@@ -1242,7 +1234,7 @@ impl Executor {
         if cmd.default_path && cmd.resolved.is_none() && !cmd.program.contains('/') {
             let missing = io::Error::from(io::ErrorKind::NotFound);
             return self.command_error(
-                Error::spawn(&cmd.program, &missing).at(&cmd.name_span, ""),
+                Error::spawn(&cmd.program, &missing).at(cmd.name_span, ""),
                 false,
             );
         }
@@ -1341,7 +1333,7 @@ impl Executor {
             Ok(child) => child,
             Err(e) => {
                 return self
-                    .command_error(Error::spawn(&cmd.program, &e).at(&cmd.name_span, ""), false);
+                    .command_error(Error::spawn(&cmd.program, &e).at(cmd.name_span, ""), false);
             }
         };
         let pid = Pid::from_raw(child.id() as i32);
@@ -1731,7 +1723,7 @@ impl Executor {
                 for word in words {
                     match expansion::fields(word, self) {
                         Ok(fields) => values.extend(fields),
-                        Err(e) => return self.handle(e.at(word, ""), false),
+                        Err(e) => return self.handle(e.at(word.span(), ""), false),
                     }
                 }
                 values
@@ -1764,7 +1756,7 @@ impl Executor {
     fn case_clause(&mut self, clause: &CaseClause) -> ExecStatus {
         let word = match expansion::text(&clause.word, self) {
             Ok(word) => word,
-            Err(e) => return self.handle(e.at(&clause.word, ""), false),
+            Err(e) => return self.handle(e.at(clause.word.span(), ""), false),
         };
 
         for item in &clause.items {
@@ -1773,7 +1765,7 @@ impl Executor {
                 // `$(...)` in a later pattern doesn't run.
                 let pattern = match expansion::pattern(pattern, self) {
                     Ok(pattern) => pattern,
-                    Err(e) => return self.handle(e.at(pattern, ""), false),
+                    Err(e) => return self.handle(e.at(pattern.span(), ""), false),
                 };
 
                 if !pattern.matches(&word) {
@@ -1955,20 +1947,17 @@ impl Executor {
         redirects
             .iter()
             .map(|redirect| {
-                let span = redirect.span();
+                // What an error of it is about: its word.
+                let span = redirect.word().span();
                 self.expand_redirect(redirect, span)
-                    .map_err(|e| e.at(&span, ""))
+                    .map_err(|e| e.at(span, ""))
             })
             .collect()
     }
 
     /// One redirection of [`expand_redirects`](Self::expand_redirects), its
     /// word at `span`.
-    fn expand_redirect(
-        &mut self,
-        redirect: &Redirect,
-        span: Option<Span>,
-    ) -> Result<Redirection, Error> {
+    fn expand_redirect(&mut self, redirect: &Redirect, span: Span) -> Result<Redirection, Error> {
         match redirect {
             Redirect::FileRedirect(file) => Ok(Redirection::File {
                 fd: file.redirect_fd,
@@ -1996,7 +1985,7 @@ impl Executor {
                         span,
                     }),
                     _ => Err(Error::from(RedirectError::BadTarget(target))
-                        .at(&span, "neither a file descriptor nor `-`")),
+                        .at(span, "neither a file descriptor nor `-`")),
                 }
             }
         }
@@ -2006,7 +1995,7 @@ impl Executor {
     fn redirect_target(&mut self, word: &Word) -> Result<String, Error> {
         expansion::target(word, self)?.ok_or_else(|| {
             Error::from(RedirectError::BadTarget(word.to_string()))
-                .at(word, "expands to no file name or to more than one")
+                .at(word.span(), "expands to no file name or to more than one")
         })
     }
 
@@ -2033,7 +2022,7 @@ impl Executor {
     fn expand_command(&mut self, cmd: &UnsubCommand) -> Result<Option<SimpleCommand>, Error> {
         // Step 2.
         let mut fields =
-            expansion::fields(&cmd.program, self).map_err(|e| e.at(&cmd.program, ""))?;
+            expansion::fields(&cmd.program, self).map_err(|e| e.at(cmd.program.span(), ""))?;
         // The arguments of `export` and `readonly` are like assignments (tilde
         // prefixes after the `=`), like in dash.
         let declaration =
@@ -2044,7 +2033,7 @@ impl Executor {
             } else {
                 expansion::fields(word, self)
             };
-            fields.extend(expanded.map_err(|e| e.at(word, ""))?);
+            fields.extend(expanded.map_err(|e| e.at(word.span(), ""))?);
         }
         // `command [-p] name args`: the utility is `name`, looked up without the
         // functions.
@@ -2088,7 +2077,7 @@ impl Executor {
         for var in &cmd.envs {
             envs.push((
                 var.key.to_string(),
-                expansion::assignment(&var.value, self).map_err(|e| e.at(var, ""))?,
+                expansion::assignment(&var.value, self).map_err(|e| e.at(var.span(), ""))?,
             ));
         }
 
@@ -2140,7 +2129,7 @@ impl Executor {
                     .find_map(|(name, _)| self.shell.env.check_assignable(name).err());
                 match readonly {
                     Some(e) => {
-                        self.command_error(Error::from(e).at(&cmd.span, ""), state.in_pipeline)
+                        self.command_error(Error::from(e).at(cmd.span, ""), state.in_pipeline)
                     }
                     None => self.simple_command(&cmd, state),
                 }
@@ -2329,7 +2318,8 @@ impl Executor {
         // environment of the next commands. A readonly one stops the assignments
         // (the ones before stay).
         for var in envs {
-            let value = expansion::assignment(&var.value, self).map_err(|e| e.at(var, ""))?;
+            let value =
+                expansion::assignment(&var.value, self).map_err(|e| e.at(var.span(), ""))?;
             self.trace(
                 &[(var.key.to_string(), value.clone())],
                 iter::empty::<&String>(),
@@ -2337,7 +2327,7 @@ impl Executor {
             self.shell
                 .env
                 .assign(var.key, value)
-                .map_err(|e| Error::from(e).at(var, "readonly"))?;
+                .map_err(|e| Error::from(e).at(var.span(), "readonly"))?;
         }
 
         Ok(self.cmdsub_status.unwrap_or(ExecStatus::SUCCESS))
@@ -2868,7 +2858,7 @@ impl Executor {
                 // last character.
                 let end = Span::new(id, text.trim_end().len(), text.trim_end().len());
                 return Err(Error::from(error)
-                    .at(&end, "the input ends here")
+                    .at(end, "the input ends here")
                     .in_source(&source));
             }
         };

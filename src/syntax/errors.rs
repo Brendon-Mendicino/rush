@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 
 use crate::{
-    source::Span,
+    source::{Span, Spanned},
     tokenizer::{Mode, Token, TokenType},
 };
 

@@ -8,7 +8,7 @@ use regex::Regex;
 
 use crate::{
     lines::Lines,
-    source::{SourceId, Span},
+    source::{SourceId, Span, Spanned},
 };
 
 /// The kinds of tokens. Most are the operators of POSIX §2.3/§2.10.1; a word is
@@ -484,11 +484,6 @@ impl TokenType {
 }
 
 impl<'a> Token<'a> {
-    /// Where the token is in its text.
-    pub fn span(&self) -> Span {
-        Span::new(self.source, self.start, self.end)
-    }
-
     /// The text of the token after quote removal (§2.2).
     pub fn text(&self) -> String {
         match self.t_type {
@@ -502,6 +497,13 @@ impl<'a> Token<'a> {
             TokenType::HereText => unescape(self.value, |c| matches!(c, '$' | '`' | '\\' | '\n')),
             _ => self.value.to_string(),
         }
+    }
+}
+
+impl Spanned for Token<'_> {
+    /// Where the token is in its text.
+    fn span(&self) -> Span {
+        Span::new(self.source, self.start, self.end)
     }
 }
 
@@ -780,6 +782,7 @@ impl<'a> BufTokenizer<'a> {
 
     /// A tokenizer over `text`, the lines of the input (each ends in a
     /// newline, the last may not), a text of its own.
+    #[cfg(test)]
     pub fn from_text(text: &'a str) -> Self {
         Self::from_lines(Lines::new(text))
     }

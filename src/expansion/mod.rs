@@ -44,8 +44,10 @@ mod word;
 
 use crate::{
     error::Error,
+    lines::Lines,
     pattern::Pattern,
     shell::{ReadonlyError, Shell, ShellOption},
+    source::Span,
     syntax::{HereDoc, SyntaxTree, Word},
     tokenizer::BufTokenizer,
 };
@@ -160,12 +162,15 @@ pub fn heredoc(here: &HereDoc, host: &mut dyn Host) -> Result<String, ExpansionE
         return Ok(here.body.clone());
     }
 
-    let tokenizer = BufTokenizer::from_text(&here.body);
+    let lines = Lines::new(&here.body);
+    // A text of its own: the word is all of it.
+    let span = Span::new(lines.id(), 0, here.body.len());
+    let tokenizer = BufTokenizer::from_lines(lines);
     let parts = SyntaxTree::new()
         .here_body(&tokenizer)
         .ok_or_else(|| ExpansionError::expansion("syntax error: bad substitution"))?;
 
-    Ok(word::expand(&Word { parts }, true, host)?.into_text())
+    Ok(word::expand(&Word { parts, span }, true, host)?.into_text())
 }
 
 /// A prompt string (`PS4` for `set -x`): its parameter expansions, command
@@ -173,10 +178,13 @@ pub fn heredoc(here: &HereDoc, host: &mut dyn Host) -> Result<String, ExpansionE
 /// (dash and bash do these, bash also expands the backslash escapes of `PS1`
 /// only for `PS1`).
 pub fn prompt(text: &str, host: &mut dyn Host) -> Result<String, ExpansionError> {
-    let tokenizer = BufTokenizer::from_text(text);
+    let lines = Lines::new(text);
+    // A text of its own: the word is all of it.
+    let span = Span::new(lines.id(), 0, text.len());
+    let tokenizer = BufTokenizer::from_lines(lines);
     let parts = SyntaxTree::new()
         .here_body(&tokenizer)
         .ok_or_else(|| ExpansionError::expansion("syntax error: bad substitution"))?;
 
-    Ok(word::expand(&Word { parts }, true, host)?.into_text())
+    Ok(word::expand(&Word { parts, span }, true, host)?.into_text())
 }

@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     nix,
+    source::Spanned,
     syntax::{Arithmetic, Word, WordPart, is_valid_name},
     tokenizer::{Token, TokenType},
 };
@@ -123,22 +124,22 @@ fn expand_part(
             expanded.push_literal(token.value)
         }
         WordPart::Literal(token) => expanded.push_text(token.text(), quoted),
-        WordPart::SingleQuoted(texts) => {
+        WordPart::SingleQuoted { texts, .. } => {
             let text: String = texts.iter().map(|token| token.value).collect();
             expanded.push_text(text, true);
         }
-        WordPart::DoubleQuoted(parts) => return double_quoted(parts, host),
+        WordPart::DoubleQuoted { parts, .. } => return double_quoted(parts, host),
         // The error is about this `${...}`, rather than the whole word.
         WordPart::Param(expansion) => {
             return parameter::expand(expansion, quoted, host)
-                .map_err(|e| e.at(&expansion.span, ""));
+                .map_err(|e| e.at(expansion.span, ""));
         }
         WordPart::CmdSub(cmdsub) => {
             let output = substitute(Substitution::List(cmdsub), host);
             expanded.push_result(output, quoted);
         }
         WordPart::Arith(arith) => {
-            let value = arithmetic(arith, host).map_err(|e| e.at(&arith.token, ""))?;
+            let value = arithmetic(arith, host).map_err(|e| e.at(arith.token.span(), ""))?;
             expanded.push_result(value.to_string(), quoted);
         }
         WordPart::Backquoted(token) => {
@@ -176,7 +177,7 @@ fn pattern_part(
         WordPart::Literal(token) if !quoted && is_pattern_text(token) => {
             pattern.push_str(token.value);
         }
-        WordPart::DoubleQuoted(parts) => {
+        WordPart::DoubleQuoted { parts, .. } => {
             for part in parts {
                 pattern_part(part, true, pattern, host)?;
             }
@@ -184,7 +185,7 @@ fn pattern_part(
         part => {
             let text = expand_part(part, quoted, host)?.into_text();
 
-            if quoted || matches!(part, WordPart::SingleQuoted(_) | WordPart::Literal(_)) {
+            if quoted || matches!(part, WordPart::SingleQuoted { .. } | WordPart::Literal(_)) {
                 escape_pattern(&text, pattern);
             } else {
                 pattern.push_str(&text);

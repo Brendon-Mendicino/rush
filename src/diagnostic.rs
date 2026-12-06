@@ -183,7 +183,7 @@ mod tests {
         let diagnostics = Diagnostics::new(false);
         let id = SourceId::fresh();
         let source = SourceText::new(Origin::Eval, id, Rc::from("echo $u\n"), 1);
-        let error = Error::new(1, "u: unset").at(&Span::new(id, 5, 7), "here");
+        let error = Error::new(1, "u: unset").at(Span::new(id, 5, 7), "here");
 
         // Not being run: no snippet.
         assert_eq!(report(&diagnostics, &error), "error: u: unset\n");

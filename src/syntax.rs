@@ -25,9 +25,9 @@ pub enum OpenKind {
 #[derive(Debug, Clone)]
 pub struct AssignmentWord<'a> {
     pub key: &'a str,
-    /// Where `key=` is: the key is a piece of a token.
-    pub key_span: Span,
     pub value: Word<'a>,
+    /// `key=value`.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +36,8 @@ pub struct FileRedirect<'a> {
     pub file_kind: OpenKind,
     /// Expanded when the command runs (rule 2).
     pub filename: Word<'a>,
+    /// The whole redirection, `2>file`.
+    pub span: Span,
 }
 
 /// `n<&word` / `n>&word`: duplicate the fd `word` expands to, or close `n` when
@@ -46,6 +48,8 @@ pub struct DupRedirect<'a> {
     /// `>&` (the default fd is 1) rather than `<&` (0).
     pub output: bool,
     pub target: Word<'a>,
+    /// The whole redirection, `2>&1`.
+    pub span: Span,
 }
 
 /// `n<<word` / `n<<-word` (§2.7.4): the body is the lines after the one of the
@@ -68,6 +72,8 @@ pub struct HereDoc<'a> {
     /// The lines of the body, each with its newline (the last one may lack it
     /// when the input ended before the delimiter).
     pub body: String,
+    /// The operator and the delimiter, `<<EOF` (the body is not in it).
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -85,10 +91,17 @@ pub enum WordPart<'a> {
     /// `IoNumber`).
     Literal(Token<'a>),
     /// The text between single quotes (`TokenType::SqText`): none for `''`,
-    /// one token per line when it spans lines.
-    SingleQuoted(Vec<Token<'a>>),
+    /// one token per line when it spans lines. The span has the quotes.
+    SingleQuoted {
+        texts: Vec<Token<'a>>,
+        span: Span,
+    },
     /// Between double quotes: `DqText`, `Param`, `CmdSub` and `Backquoted`.
-    DoubleQuoted(Vec<WordPart<'a>>),
+    /// The span has the quotes.
+    DoubleQuoted {
+        parts: Vec<WordPart<'a>>,
+        span: Span,
+    },
     /// `$name`, `$1`, `$?`, `${name}`, `${x:-word}`...: parsed with the word,
     /// so a `${...}` that isn't one is a syntax error, also where it would
     /// never run.
@@ -165,10 +178,12 @@ pub enum ParamOp<'a> {
     RemovePrefix { largest: bool, pattern: Word<'a> },
 }
 
-/// A word: its parts. At least one, except the word of a `${x:-}`.
+/// A word: its parts. At least one, except the word of a `${x:-}` (its
+/// span is then the empty place before the `}`).
 #[derive(Debug, Clone)]
 pub struct Word<'a> {
     pub parts: Vec<WordPart<'a>>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -377,9 +392,9 @@ pub enum CmdPre<'a> {
 
 #[derive(Debug, Clone)]
 pub struct CmdSub<'a> {
-    pub and_open: Token<'a>,
-    pub close_round: Token<'a>,
     pub seq_list: Box<List<'a>>,
+    /// From the `$(` to the `)`.
+    pub span: Span,
 }
 
 /// An arithmetic expansion `$((expression))` (§2.6.4).
@@ -465,11 +480,11 @@ fn here_delimiter(word: &Word) -> (String, bool) {
                 quoted |= token.value.contains('\\');
                 delimiter.push_str(&token.text());
             }
-            WordPart::SingleQuoted(texts) => {
+            WordPart::SingleQuoted { texts, .. } => {
                 quoted = true;
                 texts.iter().for_each(|text| delimiter.push_str(text.value));
             }
-            WordPart::DoubleQuoted(parts) => {
+            WordPart::DoubleQuoted { parts, .. } => {
                 quoted = true;
                 for part in parts {
                     match part {
@@ -689,14 +704,14 @@ impl fmt::Display for WordPart<'_> {
         match self {
             WordPart::Param(param) => write!(f, "{param}"),
             WordPart::Literal(token) | WordPart::Backquoted(token) => f.write_str(token.value),
-            WordPart::SingleQuoted(texts) => {
+            WordPart::SingleQuoted { texts, .. } => {
                 f.write_str("'")?;
                 for text in texts {
                     f.write_str(text.value)?;
                 }
                 f.write_str("'")
             }
-            WordPart::DoubleQuoted(parts) => {
+            WordPart::DoubleQuoted { parts, .. } => {
                 f.write_str("\"")?;
                 for part in parts {
                     write!(f, "{part}")?;
@@ -743,59 +758,77 @@ impl fmt::Display for Word<'_> {
     }
 }
 
-impl Spanned for Token<'_> {
-    fn span(&self) -> Option<Span> {
-        Some(Token::span(self))
-    }
-}
-
-impl Spanned for WordPart<'_> {
-    fn span(&self) -> Option<Span> {
+impl Redirect<'_> {
+    /// The word of the redirection (the file, the fd, the delimiter): what an
+    /// error of it is about.
+    pub fn word(&self) -> &Word<'_> {
         match self {
-            Self::Literal(token) | Self::Backquoted(token) => Some(token.span()),
-            // The quotes are not tokens of their own: one byte on each side.
-            Self::SingleQuoted(tokens) => tokens.span().map(|span| span.widen(1, 1)),
-            Self::DoubleQuoted(parts) => parts.span().map(|span| span.widen(1, 1)),
-            Self::Param(expansion) => Some(expansion.span),
-            Self::CmdSub(cmdsub) => Some(cmdsub.and_open.span().to(cmdsub.close_round.span())),
-            Self::Arith(arith) => Some(arith.token.span()),
+            Self::FileRedirect(file) => &file.filename,
+            Self::Dup(dup) => &dup.target,
+            Self::Here(here) => &here.word,
         }
     }
 }
 
+impl Spanned for WordPart<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Self::Literal(token) | Self::Backquoted(token) => token.span(),
+            Self::SingleQuoted { span, .. } | Self::DoubleQuoted { span, .. } => *span,
+            Self::Param(expansion) => expansion.span,
+            Self::CmdSub(cmdsub) => cmdsub.span,
+            Self::Arith(arith) => arith.span(),
+        }
+    }
+}
+
+impl Spanned for ParamExpansion<'_> {
+    fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl Spanned for CmdSub<'_> {
+    fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl Spanned for Arithmetic<'_> {
+    fn span(&self) -> Span {
+        self.token.span()
+    }
+}
+
 impl Spanned for Word<'_> {
-    fn span(&self) -> Option<Span> {
-        self.parts.span()
+    fn span(&self) -> Span {
+        self.span
     }
 }
 
 impl Spanned for AssignmentWord<'_> {
-    /// `name=value`; the `=` when the value is empty.
-    fn span(&self) -> Option<Span> {
-        let key = self.key_span;
-        Some(Span::join([Some(key), self.value.span()]).unwrap_or(key))
+    fn span(&self) -> Span {
+        self.span
     }
 }
 
 impl Spanned for Redirect<'_> {
-    /// The word of the redirection: what an error of it is about.
-    fn span(&self) -> Option<Span> {
+    fn span(&self) -> Span {
         match self {
-            Self::FileRedirect(file) => file.filename.span(),
-            Self::Dup(dup) => dup.target.span(),
-            Self::Here(here) => here.word.span(),
+            Self::FileRedirect(file) => file.span,
+            Self::Dup(dup) => dup.span,
+            Self::Here(here) => here.span,
         }
     }
 }
 
 impl Spanned for UnsubCommand<'_> {
-    fn span(&self) -> Option<Span> {
-        Span::join([
-            self.envs.span(),
-            self.program.span(),
-            self.arguments.span(),
-            self.redirections.span(),
-        ])
+    fn span(&self) -> Span {
+        let words = self.envs.iter().map(Spanned::span);
+        let words = words.chain([self.program.span()]);
+        let words = words.chain(self.arguments.iter().map(Spanned::span));
+        let all = words.chain(self.redirections.iter().map(Spanned::span));
+        all.reduce(Span::to).expect("a command has a name")
     }
 }
 
@@ -1219,9 +1252,8 @@ impl SyntaxTree {
         tok.merge(sub_tok);
 
         Some(CmdSub {
-            and_open,
-            close_round,
             seq_list: Box::new(compound_list),
+            span: and_open.span().to(close_round.span()),
         })
     }
 
@@ -2435,7 +2467,7 @@ impl SyntaxTree {
 
         let io_number = self.next_if_type(&sub_tok, TokenType::IoNumber);
 
-        let new_redirect_fd = io_number.map(|io| {
+        let new_redirect_fd = io_number.as_ref().map(|io| {
             io.value
                 .parse::<i32>()
                 .expect("Parsed number shoud be a... number")
@@ -2443,13 +2475,15 @@ impl SyntaxTree {
 
         let mut redirect = self.io_file(&sub_tok).or_else(|| self.io_here(&sub_tok))?;
 
-        // Replace fd if io_number is present
-        if let Some(new_redirect_fd) = new_redirect_fd {
-            match &mut redirect {
-                Redirect::FileRedirect(file) => file.redirect_fd = new_redirect_fd,
-                Redirect::Dup(dup) => dup.fd = new_redirect_fd,
-                Redirect::Here(here) => here.fd = new_redirect_fd,
-            }
+        // Replace fd if io_number is present: the redirection starts there.
+        if let (Some(new_redirect_fd), Some(io)) = (new_redirect_fd, &io_number) {
+            let (fd, span) = match &mut redirect {
+                Redirect::FileRedirect(file) => (&mut file.redirect_fd, &mut file.span),
+                Redirect::Dup(dup) => (&mut dup.fd, &mut dup.span),
+                Redirect::Here(here) => (&mut here.fd, &mut here.span),
+            };
+            *fd = new_redirect_fd;
+            *span = io.span().to(*span);
         }
 
         tok.merge(sub_tok);
@@ -2494,6 +2528,7 @@ impl SyntaxTree {
 
         // TODO: error handling
         let filename = self.filename(&sub_tok)?;
+        let span = redirect_token.span().to(filename.span);
 
         let redirect = match redirect_token.t_type {
             TokenType::Less => Redirect::FileRedirect(FileRedirect {
@@ -2501,39 +2536,46 @@ impl SyntaxTree {
                 redirect_fd: 0,
                 file_kind: OpenKind::Read,
                 filename,
+                span,
             }),
             TokenType::Great => Redirect::FileRedirect(FileRedirect {
                 // TODO: change to handle fds
                 redirect_fd: 1,
                 file_kind: OpenKind::Replace,
                 filename,
+                span,
             }),
             TokenType::Clobber => Redirect::FileRedirect(FileRedirect {
                 redirect_fd: 1,
                 file_kind: OpenKind::Clobber,
                 filename,
+                span,
             }),
             TokenType::Dgreat => Redirect::FileRedirect(FileRedirect {
                 // TODO: change to handle fds
                 redirect_fd: 1,
                 file_kind: OpenKind::Append,
                 filename,
+                span,
             }),
             TokenType::Lessgreat => Redirect::FileRedirect(FileRedirect {
                 // TODO: change to handle fds
                 redirect_fd: 0,
                 file_kind: OpenKind::Rw,
                 filename,
+                span,
             }),
             TokenType::Lessand => Redirect::Dup(DupRedirect {
                 fd: 0,
                 output: false,
                 target: filename,
+                span,
             }),
             TokenType::Greatand => Redirect::Dup(DupRedirect {
                 fd: 1,
                 output: true,
                 target: filename,
+                span,
             }),
             _ => return None,
         };
@@ -2582,9 +2624,8 @@ impl SyntaxTree {
             _ => return None,
         };
         let word = self.here_end(&sub_tok)?;
-        let _open = self
-            .errors
-            .enter(operator.span().to(word.span()?), "here-document");
+        let span = operator.span().to(word.span);
+        let _open = self.errors.enter(span, "here-document");
         let (delimiter, quoted) = here_delimiter(&word);
         let Some(body) = sub_tok.here_body(&delimiter, strip_tabs) else {
             // The delimiter line is not there (yet).
@@ -2601,6 +2642,7 @@ impl SyntaxTree {
             delimiter,
             quoted,
             body,
+            span,
         }))
     }
 
@@ -2778,7 +2820,8 @@ impl SyntaxTree {
             parts.push(part);
         }
 
-        Some(Word { parts })
+        let span = Span::join(parts.iter().map(|part| Some(part.span())))?;
+        Some(Word { parts, span })
     }
 
     /// One part of a word, outside quotes. `glued` digits before `<`/`>` are
@@ -2803,12 +2846,20 @@ impl SyntaxTree {
             TokenType::SQuote => {
                 let quote = self.next_token(&sub_tok)?;
                 let _open = self.errors.enter(quote.span(), "quote");
-                WordPart::SingleQuoted(self.single_quoted(&sub_tok)?)
+                let (texts, close) = self.single_quoted(&sub_tok)?;
+                WordPart::SingleQuoted {
+                    texts,
+                    span: quote.span().to(close),
+                }
             }
             TokenType::DQuote => {
                 let quote = self.next_token(&sub_tok)?;
                 let _open = self.errors.enter(quote.span(), "quote");
-                WordPart::DoubleQuoted(self.double_quoted(&sub_tok)?)
+                let (parts, close) = self.double_quoted(&sub_tok)?;
+                WordPart::DoubleQuoted {
+                    parts,
+                    span: quote.span().to(close),
+                }
             }
             _ => return None,
         };
@@ -2818,9 +2869,9 @@ impl SyntaxTree {
     }
 
     /// The text between single quotes, after the opening `'`, up to and with
-    /// the closing one: none for `''`, a token per line when it spans lines.
-    /// `None` when the closing quote is missing.
-    fn single_quoted<'a, T>(&self, tok: &T) -> Option<Vec<Token<'a>>>
+    /// the closing one: none for `''`, a token per line when it spans lines;
+    /// and where the closing quote is. `None` when it is missing.
+    fn single_quoted<'a, T>(&self, tok: &T) -> Option<(Vec<Token<'a>>, Span)>
     where
         T: Tokenizer<'a>,
     {
@@ -2830,10 +2881,10 @@ impl SyntaxTree {
             self.next_if_type_in(&sub_tok, Mode::SingleQuoted, TokenType::SqText)
         })
         .collect();
-        self.next_if_type_in(&sub_tok, Mode::SingleQuoted, TokenType::SQuote)?;
+        let close = self.next_if_type_in(&sub_tok, Mode::SingleQuoted, TokenType::SQuote)?;
 
         tok.merge(sub_tok);
-        Some(texts)
+        Some((texts, close.span()))
     }
 
     /// A parameter expansion (§2.6.2), read in `mode` (the context: outside or
@@ -2915,10 +2966,10 @@ impl SyntaxTree {
         };
 
         // The `}`: `next` when there is no operator, else right after the
-        // word (`param_word` reads up to it), or after the operator for an
-        // empty word (`${x:-}`).
+        // word (`param_word` reads up to it; an empty one is the place
+        // before it).
         let end = match op.as_ref().and_then(ParamOp::operator) {
-            Some((_, word)) => word.span().unwrap_or(next.span()).widen(0, 1),
+            Some((_, word)) => word.span.widen(0, 1),
             None => next.span(),
         };
 
@@ -2950,9 +3001,15 @@ impl SyntaxTree {
             let token = self.peek_in(&sub_tok, mode)?;
             let part = match token.t_type {
                 TokenType::CloseBrace => {
-                    self.next_token_in(&sub_tok, mode)?;
+                    let close = self.next_token_in(&sub_tok, mode)?;
                     tok.merge(sub_tok);
-                    return Some(Word { parts });
+                    // An empty word is the place before the `}`.
+                    let before = Span::new(close.source, close.start, close.start);
+                    let span = Span::join(parts.iter().map(|part: &WordPart| Some(part.span())));
+                    return Some(Word {
+                        span: span.unwrap_or(before),
+                        parts,
+                    });
                 }
                 TokenType::Literal | TokenType::ParamDqText => {
                     WordPart::Literal(self.next_token_in(&sub_tok, mode)?)
@@ -2964,12 +3021,20 @@ impl SyntaxTree {
                 TokenType::Arith => WordPart::Arith(self.arithmetic(&sub_tok, mode)?),
                 TokenType::Backquoted => WordPart::Backquoted(self.next_token_in(&sub_tok, mode)?),
                 TokenType::SQuote => {
-                    self.next_token_in(&sub_tok, mode)?;
-                    WordPart::SingleQuoted(self.single_quoted(&sub_tok)?)
+                    let quote = self.next_token_in(&sub_tok, mode)?;
+                    let (texts, close) = self.single_quoted(&sub_tok)?;
+                    WordPart::SingleQuoted {
+                        texts,
+                        span: quote.span().to(close),
+                    }
                 }
                 TokenType::DQuote => {
-                    self.next_token_in(&sub_tok, mode)?;
-                    WordPart::DoubleQuoted(self.double_quoted(&sub_tok)?)
+                    let quote = self.next_token_in(&sub_tok, mode)?;
+                    let (parts, close) = self.double_quoted(&sub_tok)?;
+                    WordPart::DoubleQuoted {
+                        parts,
+                        span: quote.span().to(close),
+                    }
                 }
                 // The end of the input: no `}`.
                 _ => return None,
@@ -2979,8 +3044,9 @@ impl SyntaxTree {
     }
 
     /// The parts between double quotes, after the opening `"`, up to and with
-    /// the closing one. `None` when it is missing.
-    fn double_quoted<'a, T>(&self, tok: &T) -> Option<Vec<WordPart<'a>>>
+    /// the closing one, and where the closing quote is. `None` when it is
+    /// missing.
+    fn double_quoted<'a, T>(&self, tok: &T) -> Option<(Vec<WordPart<'a>>, Span)>
     where
         T: Tokenizer<'a>,
     {
@@ -2991,9 +3057,9 @@ impl SyntaxTree {
             let token = self.peek_in(&sub_tok, Mode::DoubleQuoted)?;
             let part = match token.t_type {
                 TokenType::DQuote => {
-                    self.next_token_in(&sub_tok, Mode::DoubleQuoted)?;
+                    let close = self.next_token_in(&sub_tok, Mode::DoubleQuoted)?;
                     tok.merge(sub_tok);
-                    return Some(parts);
+                    return Some((parts, close.span()));
                 }
                 TokenType::DqText => {
                     WordPart::Literal(self.next_token_in(&sub_tok, Mode::DoubleQuoted)?)
@@ -3024,7 +3090,7 @@ impl SyntaxTree {
 
         let first = self.peek(&sub_tok);
         let span = match self.word(&sub_tok) {
-            Some(word) if reserved(&word) == Some(expected) => word.span()?,
+            Some(word) if reserved(&word) == Some(expected) => word.span,
             _ => {
                 if let Some(first) = &first {
                     self.errors
@@ -3049,6 +3115,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let word = self.word(&sub_tok)?;
+        let span = word.span;
         let mut parts = word.parts.into_iter();
 
         let Some(WordPart::Literal(first)) = parts.next() else {
@@ -3064,12 +3131,13 @@ impl SyntaxTree {
             return None;
         }
 
+        // The value starts after the `=`.
+        let value_start = first.start + key.len() + 1;
         let mut value_parts = Vec::new();
         if !value.is_empty() {
-            let offset = key.len() + 1;
             value_parts.push(WordPart::Literal(Token {
                 value,
-                start: first.start + offset,
+                start: value_start,
                 ..first
             }));
         }
@@ -3079,8 +3147,12 @@ impl SyntaxTree {
 
         Some(AssignmentWord {
             key,
-            key_span: Span::new(first.source, first.start, first.start + key.len() + 1),
-            value: Word { parts: value_parts },
+            value: Word {
+                parts: value_parts,
+                // After the `=` (the place after it for an empty value).
+                span: Span::new(span.source, value_start, span.end),
+            },
+            span,
         })
     }
 
@@ -3279,7 +3351,7 @@ mod tests {
         let word = SyntaxTree::new().word(&tok).unwrap();
         assert!(tok.next_is_eof());
 
-        let [WordPart::DoubleQuoted(inner)] = word.parts.as_slice() else {
+        let [WordPart::DoubleQuoted { parts: inner, .. }] = word.parts.as_slice() else {
             panic!("{word:?}");
         };
         let [WordPart::Param(first), WordPart::Param(second)] = inner.as_slice() else {
@@ -3294,7 +3366,7 @@ mod tests {
         };
         assert!(matches!(
             second.parts.as_slice(),
-            [WordPart::DoubleQuoted(_)]
+            [WordPart::DoubleQuoted { .. }]
         ));
     }
 
@@ -3356,8 +3428,8 @@ mod tests {
             word.parts.as_slice(),
             [
                 WordPart::Literal(_),
-                WordPart::SingleQuoted(_),
-                WordPart::DoubleQuoted(inner),
+                WordPart::SingleQuoted { .. },
+                WordPart::DoubleQuoted { parts: inner, .. },
                 WordPart::CmdSub(_),
                 WordPart::Literal(_),
             ] if inner.len() == 2
@@ -4035,5 +4107,72 @@ mod tests {
         let text = lines.concat();
         let tok = crate::tokenizer::BufTokenizer::from_text(&text);
         assert!(SyntaxTree::new().parse(&tok).is_ok());
+    }
+
+    /// The text of `input` a node's span covers.
+    fn spanned<'t>(input: &'t str, node: &impl Spanned) -> &'t str {
+        &input[node.span().range()]
+    }
+
+    #[test]
+    fn words_span_their_quotes() {
+        for input in [
+            "''",
+            "\"\"",
+            "a\"b\"'c'",
+            "${x:-}",
+            "${x:-'a b'}",
+            "$(a b)",
+            "$((1 + 2))",
+        ] {
+            let tok = UnbufferedTokenizer::new(input);
+            let word = SyntaxTree::new().word(&tok).expect(input);
+            assert_eq!(spanned(input, &word), input);
+        }
+
+        // The empty word of `${x:-}` is the place before the `}`.
+        let input = "${x:-}";
+        let Some(ParamOp::Default { word, .. }) = expansion(input).op else {
+            panic!("{input}");
+        };
+        assert_eq!(word.span.range(), 5..5);
+    }
+
+    #[test]
+    fn the_span_of_a_quote_spans_lines() {
+        let input = "'a\nb'";
+        let tok = crate::tokenizer::BufTokenizer::from_text(input);
+        let word = SyntaxTree::new().word(&tok).unwrap();
+
+        assert_eq!(spanned(input, &word), input);
+    }
+
+    #[test]
+    fn redirections_span_their_fd_and_word() {
+        for (input, whole, word) in [
+            ("<''", "<''", "''"),
+            ("2>f", "2>f", "f"),
+            (">>'a b'", ">>'a b'", "'a b'"),
+            ("3<&0", "3<&0", "0"),
+            (">&-", ">&-", "-"),
+            // Not the body.
+            ("<<E\nE\n", "<<E", "E"),
+        ] {
+            let tok = crate::tokenizer::BufTokenizer::from_text(input);
+            let redirect = SyntaxTree::new().io_redirect(&tok).expect(input);
+            assert_eq!(spanned(input, &redirect), whole);
+            assert_eq!(spanned(input, redirect.word()), word);
+        }
+    }
+
+    #[test]
+    fn assignments_span_the_name_and_the_value() {
+        for (input, value) in [("x=1", "1"), ("x=a'b'$c", "a'b'$c"), ("x=", "")] {
+            let tok = UnbufferedTokenizer::new(input);
+            let assignment = SyntaxTree::new().assignment_word(&tok).expect(input);
+
+            assert_eq!(spanned(input, &assignment), input);
+            assert_eq!(spanned(input, &assignment.value), value);
+        }
     }
 }

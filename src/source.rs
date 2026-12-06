@@ -93,10 +93,10 @@ struct Segment {
     exact: bool,
 }
 
-/// A node of the syntax tree that knows where its text is.
+/// A node of the syntax tree: where its text is, from its first token to
+/// its last (the quotes of a quoted text, the `}` of a `${...}`).
 pub trait Spanned {
-    /// `None` for a node without text (an empty word, `''`).
-    fn span(&self) -> Option<Span>;
+    fn span(&self) -> Span;
 }
 
 impl SourceId {
@@ -269,7 +269,8 @@ impl OffsetMap {
     /// The range of the old text a range of the current one stands for.
     pub fn range(&self, range: Range<usize>) -> Range<usize> {
         let start = self.point(range.start, false);
-        start..self.point(range.end, true).max(start)
+        let end = self.point(range.end, true).max(start);
+        start..end
     }
 
     /// The old offset of `offset`: as the start of a range, or its end.
@@ -307,30 +308,6 @@ impl Segment {
         } else {
             Self { start, end, ..self }
         }
-    }
-}
-
-impl Spanned for Span {
-    fn span(&self) -> Option<Span> {
-        Some(*self)
-    }
-}
-
-impl<T: Spanned> Spanned for Option<T> {
-    fn span(&self) -> Option<Span> {
-        self.as_ref().and_then(Spanned::span)
-    }
-}
-
-impl<T: Spanned> Spanned for [T] {
-    fn span(&self) -> Option<Span> {
-        Span::join(self.iter().map(Spanned::span))
-    }
-}
-
-impl<T: Spanned> Spanned for Vec<T> {
-    fn span(&self) -> Option<Span> {
-        self.as_slice().span()
     }
 }
 
