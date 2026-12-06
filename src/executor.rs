@@ -1,12 +1,15 @@
 use crate::{
     alias,
     builtin::{self, Builtin, BuiltinDef, Kind, Status, lookup},
+    diagnostic,
     error::{Error, RedirectContext, RedirectError, Scope},
     expansion::{self, Host, Substitution},
     invocation::{Invocation, Source},
     job::{Job, JobBuilder, JobExit, JobTable},
+    lines::Lines,
     nix::{self, ForkResult, Pid, SigHandler, Signal, close, dup2_raw},
     shell::{JOB_CONTROL_SIGNALS, ReadonlyError, Shell, ShellOption, TrapAction, TrapCondition},
+    source::{Loc, Located, Origin, SourceText},
     syntax::*,
     tokenizer::{BufTokenizer, Tokenizer},
     waiter::{WaitResult, Waiter},
@@ -364,6 +367,10 @@ fn join_continuations(input: &[String]) -> Vec<String> {
 pub struct Executor {
     input: Input,
     input_buffer: Vec<String>,
+    /// What the input is, for the diagnostics: stdin or a script.
+    origin: Origin,
+    /// How many lines of the input were read: the line number of the last one.
+    lines_read: usize,
     shell: Shell,
     /// The jobs that got stopped or that run in the background, by job number.
     jobs: JobTable,
@@ -450,11 +457,22 @@ enum Redirection {
         /// `set -C` was on when the redirection was expanded: `>` may not
         /// overwrite an existing regular file.
         noclobber: bool,
+        /// Where its word is, for the diagnostic of a file that can't be
+        /// opened.
+        loc: Option<Loc>,
     },
     /// `fd>&src`, `fd<&src`
-    Dup { fd: RawFd, src: RawFd },
+    Dup {
+        fd: RawFd,
+        src: RawFd,
+        loc: Option<Loc>,
+    },
     /// `fd<<word`: the expanded body, which the command reads from `fd`.
-    Here { fd: RawFd, body: String },
+    Here {
+        fd: RawFd,
+        body: String,
+        loc: Option<Loc>,
+    },
     /// `fd>&-`, `fd<&-`
     Close { fd: RawFd },
 }
@@ -463,6 +481,10 @@ enum Redirection {
 #[derive(Debug, Clone)]
 struct SimpleCommand {
     program: String,
+    /// Where the word that gave `program` is: what "command not found" marks.
+    name_loc: Option<Loc>,
+    /// Where the whole command is: what a built-in's error marks.
+    loc: Option<Loc>,
     arguments: Vec<String>,
     redirections: Vec<Redirection>,
     /// The `VAR=x` prefixes: name and expanded value.
@@ -574,15 +596,19 @@ unsafe impl Send for ApplyerPtr {}
 unsafe impl Sync for ApplyerPtr {}
 
 impl RedirectController {
-    fn add_redirect(&mut self, redirect: &Redirection) -> Result<(), RedirectError> {
+    /// Add a redirection; its error is about its word.
+    fn add_redirect(&mut self, redirect: &Redirection) -> Result<(), Error> {
         match redirect {
             Redirection::File {
                 fd,
                 kind,
                 path,
                 noclobber,
+                loc,
             } => {
-                let file = self.open(*kind, path, *noclobber)?;
+                let file = self
+                    .open(*kind, path, *noclobber)
+                    .map_err(|e| Error::from(e).at(loc, ""))?;
                 let dst = *fd;
 
                 self.ops.push(RedirectOp::Dup {
@@ -592,7 +618,7 @@ impl RedirectController {
                 self.files.push(file);
                 self.redirected.insert(dst, true);
             }
-            &Redirection::Dup { fd, src } => {
+            &Redirection::Dup { fd, src, loc } => {
                 // Either opened by an earlier redirection of this command, or
                 // inherited from the shell, but not one of the shell's own fds.
                 // The opened files are above `floor`, so `src` can't be one of them.
@@ -602,14 +628,17 @@ impl RedirectController {
                     .copied()
                     .unwrap_or_else(|| nix::is_valid_fd(src) && !self.internal.contains(&src));
                 if !is_open {
-                    return Err(RedirectError::BadFd(src));
+                    return Err(Error::from(RedirectError::BadFd(src))
+                        .at(&loc, "not an open file descriptor"));
                 }
 
                 self.ops.push(RedirectOp::Dup { src, dst: fd });
                 self.redirected.insert(fd, true);
             }
-            Redirection::Here { fd, body } => {
-                let file = self.here_document(body)?;
+            Redirection::Here { fd, body, loc } => {
+                let file = self
+                    .here_document(body)
+                    .map_err(|e| Error::from(e).at(loc, ""))?;
                 let dst = *fd;
 
                 self.ops.push(RedirectOp::Dup {
@@ -709,7 +738,7 @@ impl RedirectController {
         }
     }
 
-    fn add_redirects(&mut self, redirections: &[Redirection]) -> Result<(), RedirectError> {
+    fn add_redirects(&mut self, redirections: &[Redirection]) -> Result<(), Error> {
         for redirect in redirections {
             self.add_redirect(redirect)?;
         }
@@ -718,10 +747,7 @@ impl RedirectController {
     }
 
     /// `internal` are the shell's own fds ([`Shell::internal_fds`]).
-    fn from_redirects(
-        redirections: &[Redirection],
-        internal: &[RawFd],
-    ) -> Result<Self, RedirectError> {
+    fn from_redirects(redirections: &[Redirection], internal: &[RawFd]) -> Result<Self, Error> {
         let highest = redirections
             .iter()
             .flat_map(Self::named_fds)
@@ -740,7 +766,7 @@ impl RedirectController {
     fn named_fds(redirect: &Redirection) -> impl Iterator<Item = RawFd> {
         let (target, source) = match *redirect {
             Redirection::File { fd, .. } => (fd, None),
-            Redirection::Dup { fd, src } => (fd, Some(src)),
+            Redirection::Dup { fd, src, .. } => (fd, Some(src)),
             Redirection::Here { fd, .. } => (fd, None),
             Redirection::Close { fd } => (fd, None),
         };
@@ -830,9 +856,9 @@ impl RedirectGuard {
 
     /// Open `redirections` and apply them to the shell, until the guard is
     /// dropped. The files opened are closed once applied.
-    fn open(redirections: &[Redirection], shell: &mut Shell) -> Result<Self, RedirectError> {
+    fn open(redirections: &[Redirection], shell: &mut Shell) -> Result<Self, Error> {
         let controller = RedirectController::from_redirects(redirections, &shell.internal_fds())?;
-        Self::apply(&controller, shell).map_err(RedirectError::Apply)
+        Self::apply(&controller, shell).map_err(|e| RedirectError::Apply(e).into())
     }
 
     fn apply(redirections: &RedirectController, shell: &mut Shell) -> io::Result<Self> {
@@ -914,11 +940,15 @@ impl Executor {
     /// to the end. The result is the shell's exit status, the one of its last
     /// command (`$?`).
     pub fn start(invocation: Invocation) -> i32 {
-        let (input, command) = match invocation.source {
-            Source::Stdin => (Input::Stdin, None),
-            Source::Command(command) => (Input::Lines(Vec::new().into_iter()), Some(command)),
+        let (input, command, origin) = match invocation.source {
+            Source::Stdin => (Input::Stdin, None, Origin::Stdin),
+            Source::Command(command) => (
+                Input::Lines(Vec::new().into_iter()),
+                Some(command),
+                Origin::CommandString,
+            ),
             Source::Script(path) => match Input::script(&path) {
-                Ok(input) => (input, None),
+                Ok(input) => (input, None, Origin::Script(path)),
                 Err(error) => {
                     error.eprint();
                     return error.status();
@@ -930,6 +960,8 @@ impl Executor {
         let mut executor = Self {
             input,
             input_buffer: Vec::new(),
+            origin,
+            lines_read: 0,
             shell: Shell::new(
                 may_be_interactive,
                 invocation.interactive,
@@ -953,6 +985,8 @@ impl Executor {
                 Error::from(message).eprint();
             }
         }
+        // `POSIXLY_CORRECT` turned the option on without `set_option`.
+        crate::diagnostic::set_posix(executor.shell.posix());
 
         // `HISTFILE`: the history of the earlier sessions.
         if executor.shell.is_interactive
@@ -974,7 +1008,7 @@ impl Executor {
             // The whole string at once, so a quote can span its lines.
             Some(command) => {
                 executor.echo_input(&command);
-                match executor.run_str(&command) {
+                match executor.run_str(&command, Origin::CommandString) {
                     ExecStatus::Exit(code) => executor.exit_code = Some(code),
                     status => executor.shell.last_status = status.code(),
                 }
@@ -1006,7 +1040,7 @@ impl Executor {
         if let Some(TrapAction::Command(action)) = self.shell.traps.remove(&TrapCondition::Exit) {
             self.shell.last_status = code;
 
-            if let ExecStatus::Exit(exit) = self.run_str(&action) {
+            if let ExecStatus::Exit(exit) = self.run_str(&action, Origin::Trap) {
                 code = exit;
             }
         }
@@ -1034,7 +1068,9 @@ impl Executor {
 
             ran += 1;
             let status = self.shell.last_status;
-            if let done @ (ExecStatus::Exit(_) | ExecStatus::Return(_)) = self.run_str(&action) {
+            if let done @ (ExecStatus::Exit(_) | ExecStatus::Return(_)) =
+                self.run_str(&action, Origin::Trap)
+            {
                 return (ran, Some(done));
             }
             self.shell.last_status = status;
@@ -1100,6 +1136,7 @@ impl Executor {
                 args: &args,
                 shell: &mut shell,
                 jobs: &mut self.jobs,
+                loc: cmd.loc,
             };
 
             builtin::run(def.run, bi)
@@ -1115,7 +1152,7 @@ impl Executor {
             // foreground job, it stops the lists and loops around it.
             Ok(Status::Signaled(sig)) => ExecStatus::Signaled(sig),
             Ok(Status::Stopped(sig)) => ExecStatus::Stopped(sig),
-            Ok(Status::Eval(program)) => match self.execute_str(&program) {
+            Ok(Status::Eval(program)) => match self.execute_str(&program, Origin::Eval) {
                 // `eval` of something that can't be parsed: an error of `eval`.
                 Err(error) => self.handle(error.in_utility(special), false),
                 // A jump in it goes on to its loop (`eval break`).
@@ -1141,8 +1178,8 @@ impl Executor {
             Ok(Status::Break(n)) => self.jump(LoopControl::Break(n)),
             Ok(Status::Continue(n)) => self.jump(LoopControl::Continue(n)),
             Ok(Status::Return(code)) => self.return_from(code),
-            Ok(Status::Source(program)) => {
-                match self.run_scope(|executor| executor.execute_str(&program)) {
+            Ok(Status::Source(path, program)) => {
+                match self.run_scope(|executor| executor.execute_str(&program, Origin::Dot(path))) {
                     // Like `eval`: an error of `.`.
                     Err(error) => self.handle(error.in_utility(special), false),
                     Ok(status) => Self::leave_scope(status),
@@ -1206,13 +1243,16 @@ impl Executor {
             match RedirectController::from_redirects(&cmd.redirections, &self.shell.internal_fds())
             {
                 Ok(controller) => controller,
-                Err(e) => return self.command_error(e.into(), state.in_pipeline),
+                Err(e) => return self.command_error(e, state.in_pipeline),
             };
 
         // `command -p` doesn't look at the `PATH` of the shell.
         if cmd.default_path && cmd.resolved.is_none() && !cmd.program.contains('/') {
             let missing = io::Error::from(io::ErrorKind::NotFound);
-            return self.command_error(Error::spawn(&cmd.program, &missing), false);
+            return self.command_error(
+                Error::spawn(&cmd.program, &missing).at(&cmd.name_loc, ""),
+                false,
+            );
         }
 
         let program = cmd.resolved.as_deref().unwrap_or(Path::new(&cmd.program));
@@ -1307,7 +1347,10 @@ impl Executor {
 
         let mut child = match spawn_result {
             Ok(child) => child,
-            Err(e) => return self.command_error(Error::spawn(&cmd.program, &e), false),
+            Err(e) => {
+                return self
+                    .command_error(Error::spawn(&cmd.program, &e).at(&cmd.name_loc, ""), false);
+            }
         };
         let pid = Pid::from_raw(child.id() as i32);
 
@@ -1414,7 +1457,7 @@ impl Executor {
         let redirect_controller =
             match RedirectController::from_redirects(redirections, &self.shell.internal_fds()) {
                 Ok(controller) => controller,
-                Err(e) => return self.command_error(e.into(), in_pipeline),
+                Err(e) => return self.command_error(e, in_pipeline),
             };
 
         // Inside a pipeline the child writes to a new pipe, whose read end is the
@@ -1619,7 +1662,7 @@ impl Executor {
         let guard = match RedirectGuard::open(&redirections, &mut self.shell) {
             Ok(guard) => guard,
             Err(e) => {
-                let e = Error::from(e).in_context(RedirectContext::Compound);
+                let e = e.in_context(RedirectContext::Compound);
                 return self.command_error(e, false);
             }
         };
@@ -1694,7 +1737,7 @@ impl Executor {
                 for word in words {
                     match expansion::fields(word, self) {
                         Ok(fields) => values.extend(fields),
-                        Err(e) => return self.handle(e, false),
+                        Err(e) => return self.handle(e.at(word, ""), false),
                     }
                 }
                 values
@@ -1727,7 +1770,7 @@ impl Executor {
     fn case_clause(&mut self, clause: &CaseClause) -> ExecStatus {
         let word = match expansion::text(&clause.word, self) {
             Ok(word) => word,
-            Err(e) => return self.handle(e, false),
+            Err(e) => return self.handle(e.at(&clause.word, ""), false),
         };
 
         for item in &clause.items {
@@ -1736,7 +1779,7 @@ impl Executor {
                 // `$(...)` in a later pattern doesn't run.
                 let pattern = match expansion::pattern(pattern, self) {
                     Ok(pattern) => pattern,
-                    Err(e) => return self.handle(e, false),
+                    Err(e) => return self.handle(e.at(pattern, ""), false),
                 };
 
                 if !pattern.matches(&word) {
@@ -1859,7 +1902,7 @@ impl Executor {
     fn command_output(&mut self, substitution: Substitution) -> Vec<u8> {
         let body = |executor: &mut Self| match substitution {
             Substitution::List(cmdsub) => executor.list(&cmdsub.seq_list),
-            Substitution::Backquoted(program) => executor.run_str(&program),
+            Substitution::Backquoted(program) => executor.run_str(&program, Origin::Backquote),
         };
 
         let (mut reader, writer) = match io::pipe() {
@@ -1917,37 +1960,60 @@ impl Executor {
     fn expand_redirects(&mut self, redirects: &[Redirect]) -> Result<Vec<Redirection>, Error> {
         redirects
             .iter()
-            .map(|redirect| match redirect {
-                Redirect::FileRedirect(file) => Ok(Redirection::File {
-                    fd: file.redirect_fd,
-                    kind: file.file_kind,
-                    path: self.redirect_target(&file.filename)?,
-                    noclobber: self.shell.has_option(ShellOption::Noclobber),
-                }),
-                Redirect::Here(here) => Ok(Redirection::Here {
-                    fd: here.fd,
-                    body: expansion::heredoc(here, self)?,
-                }),
-                Redirect::Dup(dup) => {
-                    let target = self.redirect_target(&dup.target)?;
-                    if target == "-" {
-                        return Ok(Redirection::Close { fd: dup.fd });
-                    }
-
-                    let digits = !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit());
-                    match target.parse() {
-                        Ok(src) if digits => Ok(Redirection::Dup { fd: dup.fd, src }),
-                        _ => Err(RedirectError::BadTarget(target).into()),
-                    }
-                }
+            .map(|redirect| {
+                let loc = redirect.loc();
+                self.expand_redirect(redirect, loc)
+                    .map_err(|e| e.at(&loc, ""))
             })
             .collect()
     }
 
+    /// One redirection of [`expand_redirects`](Self::expand_redirects), its
+    /// word at `loc`.
+    fn expand_redirect(
+        &mut self,
+        redirect: &Redirect,
+        loc: Option<Loc>,
+    ) -> Result<Redirection, Error> {
+        match redirect {
+            Redirect::FileRedirect(file) => Ok(Redirection::File {
+                fd: file.redirect_fd,
+                kind: file.file_kind,
+                path: self.redirect_target(&file.filename)?,
+                noclobber: self.shell.has_option(ShellOption::Noclobber),
+                loc,
+            }),
+            Redirect::Here(here) => Ok(Redirection::Here {
+                fd: here.fd,
+                body: expansion::heredoc(here, self)?,
+                loc,
+            }),
+            Redirect::Dup(dup) => {
+                let target = self.redirect_target(&dup.target)?;
+                if target == "-" {
+                    return Ok(Redirection::Close { fd: dup.fd });
+                }
+
+                let digits = !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit());
+                match target.parse() {
+                    Ok(src) if digits => Ok(Redirection::Dup {
+                        fd: dup.fd,
+                        src,
+                        loc,
+                    }),
+                    _ => Err(Error::from(RedirectError::BadTarget(target))
+                        .at(&loc, "neither a file descriptor nor `-`")),
+                }
+            }
+        }
+    }
+
     /// The word of a redirection, which must give exactly one field.
     fn redirect_target(&mut self, word: &Word) -> Result<String, Error> {
-        expansion::target(word, self)?
-            .ok_or_else(|| RedirectError::BadTarget(word.to_string()).into())
+        expansion::target(word, self)?.ok_or_else(|| {
+            Error::from(RedirectError::BadTarget(word.to_string()))
+                .at(word, "expands to no file name or to more than one")
+        })
     }
 
     /// A simple command: its words expanded, then run.
@@ -1972,17 +2038,19 @@ impl Executor {
     /// [`assignments`](Self::assignments).
     fn expand_command(&mut self, cmd: &UnsubCommand) -> Result<Option<SimpleCommand>, Error> {
         // Step 2.
-        let mut fields = expansion::fields(&cmd.program, self)?;
+        let mut fields =
+            expansion::fields(&cmd.program, self).map_err(|e| e.at(&cmd.program, ""))?;
         // The arguments of `export` and `readonly` are like assignments (tilde
         // prefixes after the `=`), like in dash.
         let declaration =
             matches!(fields.as_slice(), [name] if name == "export" || name == "readonly");
         for word in &cmd.arguments {
-            fields.extend(if declaration {
-                expansion::declaration(word, self)?
+            let expanded = if declaration {
+                expansion::declaration(word, self)
             } else {
-                expansion::fields(word, self)?
-            });
+                expansion::fields(word, self)
+            };
+            fields.extend(expanded.map_err(|e| e.at(word, ""))?);
         }
         // `command [-p] name args`: the utility is `name`, looked up without the
         // functions.
@@ -2026,12 +2094,19 @@ impl Executor {
         for var in &cmd.envs {
             envs.push((
                 var.key.to_string(),
-                expansion::assignment(&var.value, self)?,
+                expansion::assignment(&var.value, self).map_err(|e| e.at(var, ""))?,
             ));
         }
 
         Ok(Some(SimpleCommand {
             program,
+            // The word that names the utility, unless `command` came first.
+            name_loc: if skip == 0 {
+                cmd.program.loc()
+            } else {
+                cmd.loc()
+            },
+            loc: cmd.loc(),
             arguments: fields.collect(),
             redirections,
             envs,
@@ -2070,7 +2145,9 @@ impl Executor {
                     .iter()
                     .find_map(|(name, _)| self.shell.env.check_assignable(name).err());
                 match readonly {
-                    Some(e) => self.command_error(e.into(), state.in_pipeline),
+                    Some(e) => {
+                        self.command_error(Error::from(e).at(&cmd.loc, ""), state.in_pipeline)
+                    }
                     None => self.simple_command(&cmd, state),
                 }
             }
@@ -2089,7 +2166,7 @@ impl Executor {
                 Ok(guard) => CommandRun::Done(self.run_builtin(&cmd, def, guard)),
                 Err(e) => {
                     let special = def.kind == Kind::Special && !cmd.plain;
-                    self.command_error(Error::from(e).in_context(special_context(special)), false)
+                    self.command_error(e.in_context(special_context(special)), false)
                 }
             },
         }
@@ -2101,7 +2178,7 @@ impl Executor {
     fn run_function(
         &mut self,
         cmd: &SimpleCommand,
-        source: &str,
+        source: &Rc<str>,
         state: PipelineState,
     ) -> CommandRun {
         if state.in_pipeline {
@@ -2117,7 +2194,7 @@ impl Executor {
                 CommandRun::Done(status)
             }
             Err(e) => {
-                let e = Error::from(e).in_context(RedirectContext::Function);
+                let e = e.in_context(RedirectContext::Function);
                 self.command_error(e, false)
             }
         }
@@ -2128,7 +2205,7 @@ impl Executor {
     /// set exported, both put back afterwards (like dash; a function that
     /// changes a prefix variable loses the change). The status is the last
     /// command's, or the `return`'s.
-    fn call_function(&mut self, cmd: &SimpleCommand, source: &str) -> ExecStatus {
+    fn call_function(&mut self, cmd: &SimpleCommand, source: &Rc<str>) -> ExecStatus {
         let vars = cmd
             .envs
             .iter()
@@ -2139,7 +2216,7 @@ impl Executor {
         };
 
         let positional = mem::replace(&mut self.shell.positional, cmd.arguments.clone());
-        let status = self.run_scope(|executor| executor.run_text(source));
+        let status = self.run_scope(|executor| executor.run_text(source, &cmd.program));
         self.shell.positional = positional;
         self.shell.restore_vars(saved);
 
@@ -2185,11 +2262,16 @@ impl Executor {
 
     /// Parse the text of a function body (printed back by `Display`) and run
     /// it, without the dump of the syntax tree `execute_lines` does.
-    fn run_text(&mut self, text: &str) -> ExecStatus {
+    fn run_text(&mut self, text: &Rc<str>, name: &str) -> ExecStatus {
         let tokenizer = BufTokenizer::from_text(text);
+        // The same text, not a copy: the marks of an error are addresses in it.
+        let source = SourceText::new(Origin::Function(name.to_string()), Rc::clone(text), 1);
 
         match SyntaxTree::parse(&tokenizer) {
-            Ok(program) => self.program(&program),
+            Ok(program) => {
+                let _running = diagnostic::enter(&source);
+                self.program(&program)
+            }
             // It parsed when it was defined: only a bug gets here.
             Err(error) => self.handle(error.into(), false),
         }
@@ -2252,12 +2334,15 @@ impl Executor {
         // environment of the next commands. A readonly one stops the assignments
         // (the ones before stay).
         for var in envs {
-            let value = expansion::assignment(&var.value, self)?;
+            let value = expansion::assignment(&var.value, self).map_err(|e| e.at(var, ""))?;
             self.trace(
                 &[(var.key.to_string(), value.clone())],
                 iter::empty::<&String>(),
             );
-            self.shell.env.assign(var.key, value)?;
+            self.shell
+                .env
+                .assign(var.key, value)
+                .map_err(|e| Error::from(e).at(var, "readonly"))?;
         }
 
         Ok(self.cmdsub_status.unwrap_or(ExecStatus::SUCCESS))
@@ -2574,6 +2659,7 @@ impl Executor {
 
         self.echo_input(&line);
         self.input_buffer.push(line);
+        self.lines_read += 1;
         Ok(true)
     }
 
@@ -2687,8 +2773,9 @@ impl Executor {
     /// interactive one goes on with the next lines.
     fn execute(&mut self, more_input: bool) -> Option<ExecStatus> {
         let input = join_continuations(&self.input_buffer);
+        let first_line = self.lines_read + 1 - self.input_buffer.len();
 
-        match self.execute_lines(&input, more_input) {
+        match self.execute_lines(&input, more_input, self.origin.clone(), first_line) {
             Ok(status) => status,
             Err(error) => {
                 let status = self.handle(error, false);
@@ -2701,19 +2788,19 @@ impl Executor {
     /// [`execute_str`](Self::execute_str) for the callers that have no error of
     /// their own to make of a syntax error (`-c`, a trap, a backquoted command):
     /// it is reported and handled as the shell's.
-    fn run_str(&mut self, program: &str) -> ExecStatus {
-        self.execute_str(program)
+    fn run_str(&mut self, program: &str, origin: Origin) -> ExecStatus {
+        self.execute_str(program, origin)
             .unwrap_or_else(|error| self.handle(error, false))
     }
 
     /// Run a program given as a string, like `eval` does. A syntax error is
     /// returned, not reported: it is the caller's error to handle.
-    fn execute_str(&mut self, program: &str) -> Result<ExecStatus, Error> {
+    fn execute_str(&mut self, program: &str, origin: Origin) -> Result<ExecStatus, Error> {
         let lines: Vec<String> = program.split_inclusive('\n').map(String::from).collect();
         let input = join_continuations(&lines);
 
         Ok(self
-            .execute_lines(&input, false)?
+            .execute_lines(&input, false, origin, 1)?
             .unwrap_or(ExecStatus::SUCCESS))
     }
 
@@ -2731,6 +2818,8 @@ impl Executor {
         &mut self,
         input: &[String],
         more_input: bool,
+        origin: Origin,
+        first_line: usize,
     ) -> Result<Option<ExecStatus>, Error> {
         let mut input = Cow::Borrowed(input);
         if let Some(last) = input.last()
@@ -2750,13 +2839,18 @@ impl Executor {
 
         // §2.3.1: the aliases known now are substituted in the whole input, so a
         // command doesn't see the aliases defined by one read with it.
-        let text = alias::substitute(&self.shell.aliases, input.concat(), !more_input);
-        let tokenizer = BufTokenizer::from_text(&text);
-        if !more_input {
-            // A here-document still open at the end ends there (dash warns
-            // and goes on, as does this one, without the warning).
-            tokenizer.set_final();
-        }
+        let substituted = alias::substitute(&self.shell.aliases, input.concat(), !more_input);
+        let text: Rc<str> = Rc::from(substituted.text);
+        let source = match substituted.written {
+            Some((written, map)) => {
+                SourceText::rewritten(origin, Rc::clone(&text), first_line, Rc::from(written), map)
+            }
+            None => SourceText::new(origin, Rc::clone(&text), first_line),
+        };
+        // Without more input, a here-document still open at the end ends
+        // there (dash warns and goes on, as does this one, without the
+        // warning).
+        let tokenizer = BufTokenizer::from_lines(Lines::new(&text).final_input(!more_input));
 
         if tokenizer.next_is_eof() {
             return Ok(Some(ExecStatus::SUCCESS));
@@ -2766,15 +2860,25 @@ impl Executor {
         // grammar could not match.
         let program = match SyntaxTree::parse(&tokenizer) {
             Ok(program) => program,
-            Err(ParseError::Incomplete) if more_input => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(ParseError::Incomplete(_)) if more_input => return Ok(None),
+            Err(error) => {
+                // At the end of the input when no token says where: after its
+                // last character.
+                let end = Loc::of(&text[text.trim_end().len()..text.trim_end().len()]);
+                return Err(Error::from(error)
+                    .at(&end, "the input ends here")
+                    .in_source(&source));
+            }
         };
 
-        eprintln!("=== SYNTAX TREE ===");
-        eprintln!("{program:#?}");
+        // A debugging aid: it would bury the diagnostics, so only on request.
+        if std::env::var_os("RUSH_DUMP_AST").is_some() {
+            eprintln!("=== SYNTAX TREE ===");
+            eprintln!("{program:#?}");
+            eprintln!("=== COMMAND BEGIN ===");
+        }
 
-        eprintln!("=== COMMAND BEGIN ===");
-
+        let _running = diagnostic::enter(&source);
         Ok(Some(self.program(&program)))
     }
 

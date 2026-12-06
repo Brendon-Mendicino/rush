@@ -6,7 +6,11 @@ use std::{
 
 use regex::Regex;
 
-use crate::alias::Aliases;
+use crate::{
+    alias::Aliases,
+    lines::Lines,
+    source::{Loc, Located, SourceId},
+};
 
 /// The kinds of tokens. Most are the operators of POSIX §2.3/§2.10.1; a word is
 /// not one token but a run of glued parts (`Literal`, the quotes and their text,
@@ -104,9 +108,12 @@ pub struct Token<'a> {
     pub t_type: TokenType,
     /// Slice of the token over the original string
     pub value: &'a str,
-    /// Offset from the start of the string to the beginning of the token
+    /// The text the token is in.
+    pub source: SourceId,
+    /// Where the token starts in its text: an offset in all the lines of the
+    /// input, one after the other, not in its line.
     pub start: usize,
-    /// Equal to the offset + lenght of the token
+    /// `start` + the length of the token.
     pub end: usize,
     /// Right after the previous token, with no blank between them on the same
     /// line: the parts of one word are glued (`a'b'$(c)`).
@@ -144,7 +151,12 @@ pub struct UnbufferedTokenizer<'a> {
     line: &'a str,
     /// What is left of the line.
     input: Cell<&'a str>,
+    /// Where the tokenizer is in `line`.
     string_offset: Cell<usize>,
+    /// The text the line is in, and where the line starts in it: a token's
+    /// offsets are in the whole text.
+    source: SourceId,
+    line_offset: usize,
     /// Bytes of the last token that were past the end of the line.
     overflow: Cell<usize>,
     /// Where a `#` doesn't start a comment although it follows an operator
@@ -157,12 +169,13 @@ pub struct UnbufferedTokenizer<'a> {
 
 #[derive(Debug, Clone)]
 struct TokState<'a> {
-    /// The input after the current line.
-    rest: &'a str,
+    lines: Rc<Lines<'a>>,
+    /// The line after the current one.
+    next: usize,
     inner_tokenizer: UnbufferedTokenizer<'a>,
-    /// The lines of `rest` that are here-document bodies of the current line
-    /// (§2.7.4: the body starts after the next newline): the tokenizer skips
-    /// them when it goes to the next line.
+    /// The lines from `next` on that are here-document bodies of the current
+    /// line (§2.7.4: the body starts after the next newline): the tokenizer
+    /// skips them when it goes to the next line.
     here_lines: usize,
 }
 
@@ -173,13 +186,35 @@ struct ParseTrace {
     /// Some attempt asked for a token after the last one of the input.
     reached_end: Cell<bool>,
     /// Some `${...}` is malformed (not just unfinished).
-    bad_substitution: Cell<bool>,
-    /// The buffer is all the input there will be: a here-document without its
-    /// delimiter line ends at the end of the input (dash and bash warn and go
-    /// on) instead of being incomplete.
-    final_input: Cell<bool>,
+    bad_substitution: Cell<Option<Loc>>,
     /// The alias substitution this parse is looking for (see `alias`).
     aliases: RefCell<Option<Aliases>>,
+    /// The furthest place where an attempt failed: where the syntax error is.
+    failure: RefCell<Option<Failure>>,
+    /// The constructs the parser is inside of (`if`, a quote...), the
+    /// innermost last: what an input that ends too early leaves open.
+    open: RefCell<Vec<(Loc, &'static str)>>,
+}
+
+/// Where the parser gave up: the furthest token an attempt could not take,
+/// and what the attempts looked for there. A backtracking parser reports the
+/// error there: every alternative failed, the one that got furthest is the
+/// one the input was meant to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// Where the token is (`None` at the end of the input, when no token
+    /// says where: a here-document without its delimiter line).
+    pub loc: Option<Loc>,
+    /// The token is the end of the input.
+    pub at_end: bool,
+    /// The token as written.
+    pub text: String,
+    /// What the attempts looked for there (`` `then` ``, `` `)` ``), in the
+    /// order they did.
+    pub expected: Vec<String>,
+    /// At the end: the innermost construct still open there (its opening
+    /// word or character, and what it is).
+    pub open: Option<(Loc, &'static str)>,
 }
 
 /// The tokenizer of the whole input, line by line.
@@ -209,11 +244,30 @@ pub trait Tokenizer<'a>: Iterator<Item = Token<'a>> + Clone {
     fn word_continues(&self) {}
 
     /// Record that a `${...}` is malformed, for the error message.
-    fn note_bad_substitution(&self) {}
+    fn note_bad_substitution(&self, _at: Loc) {}
 
-    /// A `${...}` was recorded as malformed.
-    fn bad_substitution(&self) -> bool {
-        false
+    /// An attempt could not take `token`, where it looked for `expected` (when
+    /// it is worth saying): kept when no attempt failed further.
+    fn note_failure(&self, _token: &Token<'a>, _expected: Option<String>) {}
+
+    /// An attempt needs input after the end (a here-document's body).
+    fn note_failure_at_end(&self) {}
+
+    /// The parser starts to read a construct that something must close (an
+    /// `if`, a quote): `what` it is, opened at `at`. Until `leave_construct`.
+    fn enter_construct(&self, _at: Loc, _what: &'static str) {}
+
+    /// The parser is done with the innermost construct it entered.
+    fn leave_construct(&self) {}
+
+    /// The furthest failure noted.
+    fn failure(&self) -> Option<Failure> {
+        None
+    }
+
+    /// The `${` of a `${...}` recorded as malformed.
+    fn bad_substitution(&self) -> Option<Loc> {
+        None
     }
 
     /// The parser found `word`, one unquoted literal, where a command name goes
@@ -254,7 +308,11 @@ pub trait Tokenizer<'a>: Iterator<Item = Token<'a>> + Clone {
     fn next_if_type_in(&self, mode: Mode, t_type: TokenType) -> Option<Token<'a>> {
         match self.peek_in(mode) {
             Some(t) if t.t_type == t_type => self.next_token_in(mode),
-            _ => None,
+            Some(t) => {
+                self.note_failure(&t, t_type.describe().map(String::from));
+                None
+            }
+            None => None,
         }
     }
 
@@ -478,16 +536,69 @@ fn backquote_len(input: &str) -> Scan {
     Scan::RanOut
 }
 
-/// The length of the first line of `text`, its newline included.
-fn line_len(text: &str) -> usize {
-    text.find('\n').map_or(text.len(), |i| i + 1)
-}
-
 fn spec(pattern: &str, spec_type: TokenType) -> Specification {
     Specification {
         regex: Regex::new(pattern)
             .unwrap_or_else(|e| panic!("pattern '{}' did not compile! {:#?}", pattern, e)),
         spec_type,
+    }
+}
+
+impl TokenType {
+    /// How a diagnostic names a token of this type, when it is worth naming
+    /// as what the parser expected: the operators.
+    pub fn describe(self) -> Option<&'static str> {
+        Some(match self {
+            Self::NewLine => "a newline",
+            Self::Semicolon => "`;`",
+            Self::Dsemi => "`;;`",
+            Self::Andper => "`&`",
+            Self::AndAnd => "`&&`",
+            Self::OrOr => "`||`",
+            Self::Pipe => "`|`",
+            Self::OpenRound => "`(`",
+            Self::CloseRound => "`)`",
+            Self::CloseBrace => "`}`",
+            _ => return None,
+        })
+    }
+}
+
+impl ParseTrace {
+    /// Keep `failure` when it is further than the one kept (the end of the
+    /// input is the furthest place), or add what it expected when it is at
+    /// the same place.
+    fn fail(&self, failure: Failure) {
+        let place = |failure: &Failure| {
+            if failure.at_end {
+                usize::MAX
+            } else {
+                failure.loc.map_or(0, Loc::start)
+            }
+        };
+
+        let mut kept = self.failure.borrow_mut();
+        match &mut *kept {
+            Some(old) if place(old) > place(&failure) => {}
+            Some(old) if place(old) == place(&failure) => {
+                for expected in failure.expected {
+                    if !old.expected.contains(&expected) {
+                        old.expected.push(expected);
+                    }
+                }
+                // The innermost construct any attempt left open.
+                let start = |open: &Option<(Loc, &str)>| open.map(|(loc, _)| loc.start());
+                if start(&failure.open) > start(&old.open) {
+                    old.open = failure.open;
+                }
+            }
+            _ => *kept = Some(failure),
+        }
+    }
+
+    /// The innermost construct the parser is inside of.
+    fn innermost(&self) -> Option<(Loc, &'static str)> {
+        self.open.borrow().last().copied()
     }
 }
 
@@ -535,19 +646,35 @@ fn unescape(value: &str, escapes: impl Fn(char) -> bool) -> String {
 }
 
 impl<'a> UnbufferedTokenizer<'a> {
+    /// The tokenizer of `input`, as one line, a text of its own.
     pub fn new(input: &'a str) -> Self {
-        Self::at(input, input.len(), 0)
+        Self::within(input, SourceId::fresh(), 0)
+    }
+
+    /// The tokenizer of `input`, as one line, which starts `base` bytes into
+    /// the text `source` (the inside of a `$((...))`, read again).
+    pub fn within(input: &'a str, source: SourceId, base: usize) -> Self {
+        Self::at(input, input.len(), 0, source, base)
     }
 
     /// The tokenizer of the line `whole[..line_len]`, `offset` bytes in;
-    /// `whole` goes on to the end of the input.
-    fn at(whole: &'a str, line_len: usize, offset: usize) -> Self {
+    /// `whole` goes on to the end of the input, and starts `line_offset` bytes
+    /// into the text `source`.
+    fn at(
+        whole: &'a str,
+        line_len: usize,
+        offset: usize,
+        source: SourceId,
+        line_offset: usize,
+    ) -> Self {
         let line = &whole[..line_len];
         Self {
             whole,
             line,
             input: Cell::new(&line[offset..]),
             string_offset: Cell::new(offset),
+            source,
+            line_offset,
             overflow: Cell::new(0),
             no_comment_at: Cell::new(None),
             ran_out: Cell::new(false),
@@ -661,10 +788,12 @@ impl<'a> Tokenizer<'a> for UnbufferedTokenizer<'a> {
         let glued = !blank && self.string_offset.get() > 0;
 
         if let Some((t_type, len)) = self.multiline_token(mode) {
-            let start = self.string_offset.get();
+            let offset = self.string_offset.get();
+            let start = self.line_offset + offset;
             let token = Token {
                 t_type,
-                value: &self.whole[start..start + len],
+                value: &self.whole[offset..offset + len],
+                source: self.source,
                 start,
                 end: start + len,
                 glued,
@@ -684,11 +813,13 @@ impl<'a> Tokenizer<'a> for UnbufferedTokenizer<'a> {
 
             let match_group = captures.get(1).unwrap().as_str();
 
+            let start = self.line_offset + self.string_offset.get();
             let token = Token {
                 t_type: spec.spec_type,
                 value: match_group,
-                start: self.string_offset.get(),
-                end: self.string_offset.get() + match_group.len(),
+                source: self.source,
+                start,
+                end: start + match_group.len(),
                 glued,
             };
 
@@ -729,26 +860,28 @@ impl<'a> TokState<'a> {
     /// the tokenizer of the line starts there. `false` if there is no such
     /// line.
     fn next_line(&mut self, mut skip: usize) -> bool {
-        for _ in 0..self.here_lines {
-            self.rest = &self.rest[line_len(self.rest)..];
-        }
+        self.next += self.here_lines;
         self.here_lines = 0;
 
-        loop {
-            if self.rest.is_empty() {
-                return false;
-            }
+        while self.next < self.lines.count() {
+            let index = self.next;
+            self.next += 1;
 
-            let len = line_len(self.rest);
-            let whole = self.rest;
-            self.rest = &self.rest[len..];
-
+            let len = self.lines.line(index).len();
             if skip <= len {
-                self.inner_tokenizer = UnbufferedTokenizer::at(whole, len, skip);
+                self.inner_tokenizer = UnbufferedTokenizer::at(
+                    self.lines.rest_from(index),
+                    len,
+                    skip,
+                    self.lines.id(),
+                    self.lines.offset(index),
+                );
                 return true;
             }
             skip -= len;
         }
+
+        false
     }
 }
 
@@ -762,28 +895,25 @@ impl<'a> BufTokenizer<'a> {
     }
 
     /// A tokenizer over `text`, the lines of the input (each ends in a
-    /// newline, the last may not). It is one string, so that a token can span
-    /// lines.
+    /// newline, the last may not), a text of its own.
     pub fn from_text(text: &'a str) -> Self {
-        Self {
-            state: RefCell::new(TokState {
-                rest: text,
-                inner_tokenizer: UnbufferedTokenizer::new(""),
-                here_lines: 0,
-            }),
-            prev_state: RefCell::new(None),
-            trace: Rc::default(),
-        }
+        Self::from_lines(Lines::new(text))
+    }
+
+    /// A tokenizer over `lines`, read one at a time.
+    pub fn from_lines(lines: Lines<'a>) -> Self {
+        let empty = UnbufferedTokenizer::within("", lines.id(), 0);
+        Self::new(TokState {
+            lines: Rc::new(lines),
+            next: 0,
+            inner_tokenizer: empty,
+            here_lines: 0,
+        })
     }
 
     /// Look for the aliases to substitute while parsing (`alias::substitute`).
     pub fn set_aliases(&self, aliases: Aliases) {
         *self.trace.aliases.borrow_mut() = Some(aliases);
-    }
-
-    /// The buffer is all the input there will be (see `ParseTrace`).
-    pub fn set_final(&self) {
-        self.trace.final_input.set(true);
     }
 
     /// Advances to the next line and stores it into a new
@@ -818,7 +948,9 @@ impl<'a> BufTokenizer<'a> {
 
         let token = state.inner_tokenizer.next_token_in(mode);
         if state.inner_tokenizer.take_ran_out() {
+            // A `$((` or a backquote not closed before the end.
             self.trace.reached_end.set(true);
+            self.note_failure_at_end();
         }
 
         let overflow = state.inner_tokenizer.take_overflow();
@@ -864,6 +996,13 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
 
         if matches!(&token, Some(t) if t.t_type == TokenType::Eof) {
             self.trace.reached_end.set(true);
+            // Inside a quote or a `${...}` the end of the input is where more
+            // is needed. In `Normal` mode it may only be a look ahead (is the
+            // next token glued to a word?): the parser notes it when it
+            // expected something there.
+            if mode != Mode::Normal {
+                self.note_failure_at_end();
+            }
         }
 
         token
@@ -888,20 +1027,52 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
         self.trace.reached_end.get()
     }
 
-    fn note_bad_substitution(&self) {
-        self.trace.bad_substitution.set(true);
+    fn note_bad_substitution(&self, at: Loc) {
+        self.trace.bad_substitution.set(Some(at));
     }
 
-    fn bad_substitution(&self) -> bool {
+    fn note_failure(&self, token: &Token<'a>, expected: Option<String>) {
+        let at_end = token.t_type == TokenType::Eof;
+        self.trace.fail(Failure {
+            loc: token.loc(),
+            at_end,
+            text: token.value.to_string(),
+            expected: expected.into_iter().collect(),
+            open: at_end.then(|| self.trace.innermost()).flatten(),
+        });
+    }
+
+    fn note_failure_at_end(&self) {
+        self.trace.fail(Failure {
+            loc: None,
+            at_end: true,
+            text: String::new(),
+            expected: Vec::new(),
+            open: self.trace.innermost(),
+        });
+    }
+
+    fn enter_construct(&self, at: Loc, what: &'static str) {
+        self.trace.open.borrow_mut().push((at, what));
+    }
+
+    fn leave_construct(&self) {
+        self.trace.open.borrow_mut().pop();
+    }
+
+    fn failure(&self) -> Option<Failure> {
+        self.trace.failure.borrow().clone()
+    }
+
+    fn bad_substitution(&self) -> Option<Loc> {
         self.trace.bad_substitution.get()
     }
 
     fn here_body(&self, delimiter: &str, strip_tabs: bool) -> Option<String> {
         let mut state = self.state.borrow_mut();
-        let lines: Vec<&'a str> = state
-            .rest
-            .split_inclusive('\n')
-            .skip(state.here_lines)
+        let first = state.next + state.here_lines;
+        let lines: Vec<&'a str> = (first..state.lines.count())
+            .map(|index| state.lines.line(index))
             .collect();
         let content = |line: &&'a str| -> &'a str {
             if strip_tabs {
@@ -924,9 +1095,10 @@ impl<'a> Tokenizer<'a> for BufTokenizer<'a> {
         // No delimiter line (yet): the body goes to the end of a final input.
         let (end, used) = match end {
             Some(end) => (end, end + 1),
-            None if self.trace.final_input.get() => (lines.len(), lines.len()),
+            None if state.lines.is_final() => (lines.len(), lines.len()),
             None => {
                 self.trace.reached_end.set(true);
+                self.note_failure_at_end();
                 return None;
             }
         };
@@ -1200,6 +1372,7 @@ mod tests {
         let token = |t_type, value| Token {
             t_type,
             value,
+            source: SourceId::NONE,
             start: 0,
             end: 0,
             glued: false,
@@ -1212,5 +1385,86 @@ mod tests {
             r#"$`"\\a"#
         );
         assert_eq!(token(TokenType::SqText, r"\a\\").text(), r"\a\\");
+    }
+
+    /// The tokens of `tok` up to the end: their text and where they are.
+    fn placed<'a>(tok: &impl Tokenizer<'a>) -> Vec<(&'a str, usize, usize)> {
+        let mut tokens = Vec::new();
+        while let Some(token) = tok.next_token() {
+            if token.t_type == TokenType::Eof {
+                break;
+            }
+            tokens.push((token.value, token.start, token.end));
+        }
+        tokens
+    }
+
+    #[test]
+    fn offsets_count_over_all_the_lines() {
+        let tok = BufTokenizer::from_text("echo a\nfi b\n");
+
+        assert_eq!(
+            placed(&tok),
+            [
+                ("echo", 0, 4),
+                ("a", 5, 6),
+                ("\n", 6, 7),
+                ("fi", 7, 9),
+                ("b", 10, 11),
+                ("\n", 11, 12),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_token_over_lines_and_the_line_after_it() {
+        let tok = BufTokenizer::from_text("a $((1\n+2)) b\nc\n");
+
+        assert_eq!(
+            placed(&tok),
+            [
+                ("a", 0, 1),
+                ("$((1\n+2))", 2, 11),
+                ("b", 12, 13),
+                ("\n", 13, 14),
+                ("c", 14, 15),
+                ("\n", 15, 16),
+            ]
+        );
+    }
+
+    #[test]
+    fn here_document_lines_are_skipped_but_counted() {
+        let tok = BufTokenizer::from_text("cat <<E\nbody\nE\nx\n");
+
+        assert_eq!(tok.next_token().unwrap().value, "cat");
+        assert_eq!(tok.next_token().unwrap().value, "<<");
+        assert_eq!(tok.next_token().unwrap().value, "E");
+        assert_eq!(tok.here_body("E", false).as_deref(), Some("body\n"));
+        assert_eq!(placed(&tok), [("\n", 7, 8), ("x", 15, 16), ("\n", 16, 17)]);
+    }
+
+    #[test]
+    fn a_piece_read_again_keeps_its_place() {
+        let lines = Lines::new("echo $((a + b))\n");
+        let id = lines.id();
+        let tok = BufTokenizer::from_lines(lines);
+
+        tok.next_token();
+        let arith = tok.next_token().unwrap();
+        assert_eq!((arith.source, arith.start), (id, 5));
+
+        let inner = UnbufferedTokenizer::within("a + b", arith.source, arith.start + 3);
+        let a = inner.next_token().unwrap();
+        assert_eq!((a.source, a.start, a.end), (id, 8, 9));
+        assert_eq!(placed(&inner), [("+", 10, 11), ("b", 12, 13)]);
+    }
+
+    #[test]
+    fn every_text_has_its_own_id() {
+        let one = BufTokenizer::from_text("a").next_token().unwrap();
+        let other = BufTokenizer::from_text("a").next_token().unwrap();
+
+        assert_ne!(one.source, other.source);
     }
 }

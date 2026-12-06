@@ -707,6 +707,54 @@ pub fn child_max() -> usize {
     }
 }
 
+/// A pipe with both ends close-on-exec: the read end and the write end.
+pub fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    cvt(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })?;
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// A pipe with both ends close-on-exec and non-blocking, for [`set_wake_fd`].
+pub fn pipe_nonblocking() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    cvt(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) })?;
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// An anonymous temporary file, read and write: created in `$TMPDIR` (or
+/// `/tmp`) under a name nobody else has, and unlinked at once.
+pub fn temp_file() -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    let dir = std::env::temp_dir();
+    loop {
+        let name = format!(
+            "rush-here-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = dir.join(name);
+
+        match File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                std::fs::remove_file(&path)?;
+                return Ok(file);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// The name of every signal, in the order of their numbers (`kill -l`).
 pub fn signal_list() -> Vec<Signal> {
     let mut all: Vec<Signal> = SIGNAL_NAMES.iter().map(|(_, sig)| *sig).collect();
@@ -773,54 +821,6 @@ mod tests {
                 let res = waitpid(WaitPid::Single(pid), 0).unwrap();
                 assert!(matches!(res, WaitRes::Exited(p, 3) if p == pid), "{res:?}");
             }
-        }
-    }
-}
-
-/// A pipe with both ends close-on-exec: the read end and the write end.
-pub fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as RawFd; 2];
-    cvt(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })?;
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-/// A pipe with both ends close-on-exec and non-blocking, for [`set_wake_fd`].
-pub fn pipe_nonblocking() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as RawFd; 2];
-    cvt(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) })?;
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-/// An anonymous temporary file, read and write: created in `$TMPDIR` (or
-/// `/tmp`) under a name nobody else has, and unlinked at once.
-pub fn temp_file() -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    let dir = std::env::temp_dir();
-    loop {
-        let name = format!(
-            "rush-here-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = dir.join(name);
-
-        match File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => {
-                std::fs::remove_file(&path)?;
-                return Ok(file);
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
         }
     }
 }

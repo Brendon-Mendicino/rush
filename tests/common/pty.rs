@@ -121,10 +121,18 @@ impl InteractiveShell {
         shell
     }
 
-    /// Start the shell with `args` on a fresh pty. Without `-i` it is
+    /// Start the shell with `args` on a fresh pty, in POSIX mode (`--posix`:
+    /// one-line errors, like `common::shell_command`). Without `-i` it is
     /// interactive only when stdin and stderr are terminals, and stderr is
     /// not.
     pub fn start(args: &[&str]) -> Self {
+        let mut all = vec!["--posix"];
+        all.extend_from_slice(args);
+        Self::start_normal(&all)
+    }
+
+    /// `start` in the normal mode: errors are rustc-like diagnostics.
+    pub fn start_normal(args: &[&str]) -> Self {
         let (master, slave) = open_pty();
 
         // stdin and stdout on the slave, and `-i`: the shell is interactive

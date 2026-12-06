@@ -128,13 +128,17 @@ fn expand_part(
             expanded.push_text(text, true);
         }
         WordPart::DoubleQuoted(parts) => return double_quoted(parts, host),
-        WordPart::Param(expansion) => return parameter::expand(expansion, quoted, host),
+        // The error is about this `${...}`, rather than the whole word.
+        WordPart::Param(expansion) => {
+            return parameter::expand(expansion, quoted, host)
+                .map_err(|e| e.at(&expansion.loc, ""));
+        }
         WordPart::CmdSub(cmdsub) => {
             let output = substitute(Substitution::List(cmdsub), host);
             expanded.push_result(output, quoted);
         }
         WordPart::Arith(arith) => {
-            let value = arithmetic(arith, host)?;
+            let value = arithmetic(arith, host).map_err(|e| e.at(&arith.token, ""))?;
             expanded.push_result(value.to_string(), quoted);
         }
         WordPart::Backquoted(token) => {

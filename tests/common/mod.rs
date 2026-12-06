@@ -11,8 +11,18 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-/// The shell, non-interactive: every stream is a pipe.
+/// The shell, non-interactive: every stream is a pipe. In POSIX mode
+/// (`--posix`), so errors are the one-line `rush: <message>` the tests assert
+/// on; `shell_command_normal` for the rustc-like diagnostics.
 pub fn shell_command(cwd: &Path) -> Command {
+    let mut command = shell_command_normal(cwd);
+    // First: the arguments a test adds (`-c`, `-e`, a script) come after it.
+    command.arg("--posix");
+    command
+}
+
+/// The shell in its normal mode (rich diagnostics), non-interactive.
+pub fn shell_command_normal(cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rush"));
     command
         .current_dir(cwd)
@@ -42,6 +52,14 @@ pub fn run(mut command: Command, input: &str) -> Output {
 
 pub fn run_shell(input: &str) -> Output {
     run_shell_in(input, Path::new(env!("CARGO_TARGET_TMPDIR")))
+}
+
+/// `run_shell` in the normal mode: errors are rustc-like diagnostics.
+pub fn run_shell_normal(input: &str) -> Output {
+    run(
+        shell_command_normal(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        input,
+    )
 }
 
 pub fn stdout(output: &Output) -> String {

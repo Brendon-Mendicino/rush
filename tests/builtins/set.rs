@@ -250,11 +250,12 @@ fn nounset_off_again() {
 fn verbose_writes_the_input_lines_to_stderr() {
     let output = run_shell("echo a\nset -v\necho b\nset +v\necho c\n");
     let err = stderr(&output);
+    let lines: Vec<&str> = err.lines().collect();
 
-    assert!(err.contains("\necho b\n"), "{err}");
-    assert!(err.contains("\nset +v\n"), "{err}");
+    assert!(lines.contains(&"echo b"), "{err}");
+    assert!(lines.contains(&"set +v"), "{err}");
     assert!(
-        !err.contains("\necho a\n") && !err.contains("\necho c\n"),
+        !lines.contains(&"echo a") && !lines.contains(&"echo c"),
         "{err}"
     );
     assert_eq!(stdout(&output), "a\nb\nc\n");
@@ -318,7 +319,8 @@ fn ignoreeof_nolog_and_vi_are_state() {
         "set -o ignoreeof -o nolog -o vi\nset -o | grep -c ' on'\nset +o vi\nset -o | grep -c ' on'\n",
     );
 
-    assert_eq!(stdout(&output), "3\n2\n");
+    // And `posix`, which the test helpers turn on (`--posix`).
+    assert_eq!(stdout(&output), "4\n3\n");
 }
 
 #[test]
@@ -340,4 +342,15 @@ fn redirected_and_in_a_pipeline() {
 
     // In a pipeline it runs in a child: the shell's parameters don't change.
     assert_eq!(stdout(&output), "1\n0\n");
+}
+
+#[test]
+fn posix_is_an_option() {
+    let output =
+        run_shell("set -o | grep posix\nset +o posix\nset -o | grep posix\nset +o | grep posix\n");
+
+    assert_eq!(
+        stdout(&output),
+        "posix       on\nposix       off\nset +o posix\n"
+    );
 }

@@ -11,6 +11,7 @@ use crate::{
     job::{JobId, JobTable},
     nix,
     shell::{self, Shell, Value, VarAttr},
+    source::Loc,
     syntax,
 };
 
@@ -73,6 +74,9 @@ pub struct Builtin<'stream, 'args, 'arg, 'shell, 'jobs> {
     pub shell: &'shell mut Shell,
     /// The shell's jobs, for `jobs`, `fg` and `bg`.
     pub jobs: &'jobs mut JobTable,
+    /// Where the command is in the source: what the diagnostic of an error
+    /// the built-in returns marks.
+    pub loc: Option<Loc>,
 }
 
 /// How a built-in finished.
@@ -90,10 +94,10 @@ pub enum Status {
     Exit(i32),
     /// `return`: leave the function or the dot script with this status.
     Return(i32),
-    /// `.`: run this program, the contents of the file, in the current shell
-    /// environment as a dot script (`return` stops it), its status becomes the
-    /// status of the built-in.
-    Source(String),
+    /// `.`: run this program, the contents of the file (its path, for the
+    /// diagnostics), in the current shell environment as a dot script
+    /// (`return` stops it), its status becomes the status of the built-in.
+    Source(std::path::PathBuf, String),
     /// `break n`: leave the `n`th enclosing loop, `n >= 1`.
     Break(usize),
     /// `continue n`: go to the top of the `n`th enclosing loop, `n >= 1`.
@@ -159,7 +163,7 @@ pub fn run(f: FnBuiltin, mut bi: Builtin) -> Result<Status, Error> {
     // status still tells that it failed.
     let error = match result {
         Ok(status) => return Ok(status),
-        Err(error) => error.with_command(bi.args[0]),
+        Err(error) => error.with_command(bi.args[0]).at(&bi.loc, ""),
     };
 
     match error.usage() {
@@ -473,10 +477,14 @@ impl Builtin<'_, '_, '_, '_, '_> {
         Ok(T::from_arg_matches_mut(&mut matches)?)
     }
 
-    /// Write a diagnostic, `rush: <name>: <message>`, without stopping the built-in:
-    /// for the errors after which it goes on, and fails at the end.
+    /// Write a diagnostic, `rush: <name>: <message>` in POSIX mode (the rich
+    /// one marks the command otherwise), without stopping the built-in: for
+    /// the errors after which it goes on, and fails at the end.
     pub(self) fn report(&mut self, message: impl Display) -> io::Result<()> {
-        writeln!(self.stderr, "rush: {}: {message}", self.args[0])
+        Error::new(1, message.to_string())
+            .with_command(self.args[0])
+            .at(&self.loc, "")
+            .report(self.stderr)
     }
 }
 
@@ -532,6 +540,7 @@ mod tests {
                 args,
                 shell: &mut shell,
                 jobs: &mut jobs,
+                loc: None,
             },
         );
 

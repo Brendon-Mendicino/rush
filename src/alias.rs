@@ -20,7 +20,7 @@
 
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-use crate::{syntax::SyntaxTree, tokenizer::BufTokenizer};
+use crate::{lines::Lines, source::OffsetMap, syntax::SyntaxTree, tokenizer::BufTokenizer};
 
 /// Upper bound of the substitutions of one input: chains of aliases end by
 /// themselves (the recursion guard), this only stops a pathological input.
@@ -53,6 +53,16 @@ struct Active {
     name: String,
     start: usize,
     end: usize,
+}
+
+/// An input after alias substitution.
+#[derive(Debug)]
+pub struct Substituted {
+    /// What the shell parses.
+    pub text: String,
+    /// The input as it was written and how the offsets of `text` map back to
+    /// it, when a substitution changed it: what a diagnostic shows.
+    pub written: Option<(String, OffsetMap)>,
 }
 
 /// A word to replace with the value of its alias.
@@ -166,20 +176,25 @@ impl Aliases {
 
 /// `text` with the aliases of `table` substituted. `final_input` is how the
 /// tokenizer is told that the input is all there is (as for the real parse).
-pub fn substitute(table: &BTreeMap<String, String>, text: String, final_input: bool) -> String {
+pub fn substitute(
+    table: &BTreeMap<String, String>,
+    text: String,
+    final_input: bool,
+) -> Substituted {
     if table.is_empty() {
-        return text;
+        return Substituted {
+            text,
+            written: None,
+        };
     }
 
     let mut text = text;
+    let mut written: Option<(String, OffsetMap)> = None;
     let aliases = Aliases::new(table, &text);
     for _ in 0..LIMIT {
         aliases.rebase(&text);
         let pending = {
-            let tokenizer = BufTokenizer::from_text(&text);
-            if final_input {
-                tokenizer.set_final();
-            }
+            let tokenizer = BufTokenizer::from_lines(Lines::new(&text).final_input(final_input));
             tokenizer.set_aliases(aliases.clone());
             // The tree is not used: only what the parser met on its way.
             let _ = SyntaxTree::parse(&tokenizer);
@@ -187,12 +202,17 @@ pub fn substitute(table: &BTreeMap<String, String>, text: String, final_input: b
         };
 
         match pending {
-            Some(pending) => text = aliases.apply(&text, pending),
+            Some(pending) => {
+                let (_, map) =
+                    written.get_or_insert_with(|| (text.clone(), OffsetMap::identity(text.len())));
+                map.replace(pending.start, pending.end, pending.value.len());
+                text = aliases.apply(&text, pending);
+            }
             None => break,
         }
     }
 
-    text
+    Substituted { text, written }
 }
 
 #[cfg(test)]
@@ -207,7 +227,7 @@ mod tests {
     }
 
     fn expand(pairs: &[(&str, &str)], text: &str) -> String {
-        substitute(&table(pairs), text.to_string(), true)
+        substitute(&table(pairs), text.to_string(), true).text
     }
 
     #[test]

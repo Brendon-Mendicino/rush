@@ -1,10 +1,12 @@
 //! The shell's own command line (`sh` in XCU):
 //!
 //! ```text
-//! rush [-abCefhimnuvx] [-o option]... [+abCefhmnuvx] [+o option]... [command_file [argument...]]
+//! rush [--posix] [-abCefhimnuvx] [-o option]... [+abCefhmnuvx] [+o option]... [command_file [argument...]]
 //! rush -c [options] command_string [command_name [argument...]]
 //! rush -s [options] [argument...]
 //! ```
+//!
+//! `--posix` is rush's own, like bash's: `set -o posix` from the start.
 
 use std::path::PathBuf;
 
@@ -35,9 +37,10 @@ pub struct Invocation {
 }
 
 // TODO: make this more descriptive, more like clap help messages
-pub const USAGE: &str = "usage: rush [-abCefhimnuvx] [-o option] [command_file [argument...]]
-       rush -c [-abCefhimnuvx] [-o option] command_string [command_name [argument...]]
-       rush -s [-abCefhimnuvx] [-o option] [argument...]";
+pub const USAGE: &str =
+    "usage: rush [--posix] [-abCefhimnuvx] [-o option] [command_file [argument...]]
+       rush -c [--posix] [-abCefhimnuvx] [-o option] command_string [command_name [argument...]]
+       rush -s [--posix] [-abCefhimnuvx] [-o option] [argument...]";
 
 impl Invocation {
     /// Parse the arguments, the program name first. The error is the message,
@@ -55,6 +58,14 @@ impl Invocation {
             // `--` and `-` end the options.
             if arg == "--" || arg == "-" {
                 break;
+            }
+            // The long options, rush's own.
+            if let Some(long) = arg.strip_prefix("--") {
+                match long {
+                    "posix" => options.push((ShellOption::Posix, true)),
+                    _ => return Err(format!("{arg}: invalid option")),
+                }
+                continue;
             }
 
             let on = arg.starts_with('-');
@@ -188,6 +199,16 @@ mod tests {
                 (ShellOption::Nounset, false),
             ]
         );
+    }
+
+    #[test]
+    fn posix_is_a_long_option() {
+        let inv = parse(&["--posix", "-e", "-c", "cmd"]).unwrap();
+        assert_eq!(
+            inv.options,
+            [(ShellOption::Posix, true), (ShellOption::Errexit, true)]
+        );
+        assert_eq!(parse(&["--nope"]).unwrap_err(), "--nope: invalid option");
     }
 
     #[test]

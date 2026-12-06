@@ -240,7 +240,8 @@ fn works_in_eval_and_dash_c() {
     let output = run_shell("eval 'cat <<EOF\nev\nEOF'\n");
     assert_eq!(stdout(&output), "ev\n");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rush"))
+    let mut command = common::shell_command(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let output = command
         .args(["-c", "cat <<EOF\ndash c\nEOF\n"])
         .output()
         .unwrap();

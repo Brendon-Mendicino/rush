@@ -46,7 +46,7 @@ pub fn dot(bi: &mut Builtin) -> BuiltinResult {
         )
     })?;
 
-    Ok(Status::Source(contents))
+    Ok(Status::Source(path, contents))
 }
 
 /// The file `.` reads: `file` itself when it has a slash, otherwise the first

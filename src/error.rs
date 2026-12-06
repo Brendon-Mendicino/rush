@@ -45,9 +45,17 @@
 //! error's own: 1, 2 for a syntax error and for what a built-in says (usage),
 //! 126 and 127 for a program that can't be run.
 
-use std::{fmt, io, io::Write, os::fd::RawFd};
+use std::{fmt, io, io::Write, os::fd::RawFd, rc::Rc};
 
-use crate::{job::JobIdError, nix, shell::ReadonlyError, syntax::ParseError};
+use crate::{
+    diagnostic,
+    job::JobIdError,
+    nix,
+    shell::ReadonlyError,
+    source::{Loc, Located, SourceText, Span},
+    syntax::ParseError,
+    tokenizer::Failure,
+};
 
 /// What an error is, as §2.8.1 sorts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +131,39 @@ pub struct Error {
     /// The utility it is about, put before the message.
     command: Option<String>,
     body: Body,
+    /// What in the source it is about, for the rich diagnostic (see
+    /// `diagnostic`): set by whoever knows, the innermost first. A [`Loc`] is
+    /// resolved when the error is reported: against `source`, or the texts
+    /// the executor is running (`diagnostic::enter`).
+    marks: Vec<Mark>,
+    /// The text the marks are in, when the error leaves it before it is
+    /// reported (a syntax error).
+    source: Option<Rc<SourceText>>,
+}
+
+/// A part of the source an error is about, not resolved yet.
+#[derive(Debug, Clone)]
+struct Mark {
+    loc: Loc,
+    message: String,
+    primary: bool,
+}
+
+/// The text an error is about and the marks to draw under it.
+#[derive(Debug)]
+pub struct Location {
+    pub source: Rc<SourceText>,
+    /// The primary label first.
+    pub labels: Vec<Label>,
+}
+
+/// A mark under a part of the source: `^^^` for the primary one, `---` for
+/// the others, with a message (may be empty).
+#[derive(Debug, Clone)]
+pub struct Label {
+    pub span: Span,
+    pub message: String,
+    pub primary: bool,
 }
 
 #[derive(Debug)]
@@ -142,6 +183,8 @@ impl Error {
             status,
             command: None,
             body: Body::Message(message.into()),
+            marks: Vec::new(),
+            source: None,
         }
     }
 
@@ -174,9 +217,8 @@ impl Error {
 
         Self {
             kind,
-            status,
             command: Some(program.to_string()),
-            body: Body::Message(message),
+            ..Self::new(status, message)
         }
     }
 
@@ -214,6 +256,68 @@ impl Error {
         self
     }
 
+    /// The same error, about `node` with `label` under it, unless it already
+    /// says what it is about (the innermost place wins: the `${u?}` in a word,
+    /// rather than the word). Nothing changes for a node without text.
+    pub fn at(mut self, node: &impl Located, label: impl Into<String>) -> Self {
+        if !self.marks.iter().any(|mark| mark.primary)
+            && let Some(loc) = node.loc()
+        {
+            self.marks.insert(
+                0,
+                Mark {
+                    loc,
+                    message: label.into(),
+                    primary: true,
+                },
+            );
+        }
+        self
+    }
+
+    /// The same error with another mark, `---` under `node`.
+    pub fn secondary(mut self, node: &impl Located, label: impl Into<String>) -> Self {
+        if let Some(loc) = node.loc() {
+            self.marks.push(Mark {
+                loc,
+                message: label.into(),
+                primary: false,
+            });
+        }
+        self
+    }
+
+    /// The same error, its marks in `source`: for an error that leaves the
+    /// text it is about before it is reported (a syntax error).
+    pub fn in_source(mut self, source: &Rc<SourceText>) -> Self {
+        self.source.get_or_insert_with(|| Rc::clone(source));
+        self
+    }
+
+    pub fn location(&self) -> Option<Location> {
+        let primary = self.marks.iter().find(|mark| mark.primary)?;
+        let source = match &self.source {
+            Some(source) => Rc::clone(source),
+            None => diagnostic::source_of(primary.loc)?,
+        };
+        let labels = self
+            .marks
+            .iter()
+            .filter_map(|mark| {
+                Some(Label {
+                    span: source.span(mark.loc)?,
+                    message: mark.message.clone(),
+                    primary: mark.primary,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        labels
+            .first()
+            .is_some_and(|label| label.primary)
+            .then_some(Location { source, labels })
+    }
+
     pub fn kind(&self) -> Kind {
         self.kind
     }
@@ -232,12 +336,14 @@ impl Error {
         }
     }
 
-    /// Write the diagnostic: `rush: [<command>: ]<message>`, or what clap
-    /// formats for a usage error.
+    /// Write the diagnostic: in POSIX mode `rush: [<command>: ]<message>`,
+    /// otherwise the rich one of `diagnostic::render`; what clap formats for a
+    /// usage error in both.
     pub fn report(&self, out: &mut dyn Write) -> io::Result<()> {
         match &self.body {
             Body::Usage(e) => write!(out, "{e}"),
-            Body::Message(_) => writeln!(out, "rush: {self}"),
+            Body::Message(_) if diagnostic::posix() => writeln!(out, "rush: {self}"),
+            Body::Message(_) => writeln!(out, "{}", diagnostic::render(self, diagnostic::color())),
         }
     }
 
@@ -325,10 +431,8 @@ impl fmt::Display for RedirectError {
 impl From<clap::Error> for Error {
     fn from(e: clap::Error) -> Self {
         Self {
-            kind: Kind::Utility,
-            status: 2,
-            command: None,
             body: Body::Usage(e),
+            ..Self::new(2, "")
         }
     }
 }
@@ -379,12 +483,30 @@ impl From<RedirectError> for Error {
     }
 }
 
-/// Input that is not shell language: status 2, like dash.
+/// Input that is not shell language: status 2, like dash. The message stays
+/// the one of POSIX mode; the mark says what was found where, and what was
+/// expected there.
 impl From<ParseError> for Error {
     fn from(e: ParseError) -> Self {
-        Self {
+        let error = Self {
             kind: Kind::Syntax,
             ..Self::new(2, e.to_string())
+        };
+
+        match e {
+            ParseError::BadSubstitution(at) => error.at(&at, "not a parameter expansion"),
+            ParseError::Incomplete(failure) | ParseError::Unexpected(failure) => match failure {
+                Some(failure) => {
+                    let error = error.at(&failure.loc, failure_label(&failure));
+                    match failure.open {
+                        Some((at, what)) => {
+                            error.secondary(&at, format!("this {what} is never closed"))
+                        }
+                        None => error,
+                    }
+                }
+                None => error,
+            },
         }
     }
 }
@@ -397,6 +519,49 @@ pub trait Context<T> {
 impl<T> Context<T> for io::Result<T> {
     fn context(self, what: impl fmt::Display) -> Result<T, Error> {
         self.map_err(|e| Error::system(what, &e))
+    }
+}
+
+/// What the mark of a syntax error says: `` unexpected `fi`, expected
+/// `then` ``. Only a few alternatives are listed: a long list says little.
+fn failure_label(failure: &Failure) -> String {
+    let found = match failure.text.as_str() {
+        _ if failure.at_end => "the input ends here".to_string(),
+        "\n" => "unexpected newline".to_string(),
+        text => format!("unexpected `{text}`"),
+    };
+
+    // A command covers the reserved words and `(` that can start one; what
+    // ends a construct is worth naming next to it (`if a; b; fi` lacks its
+    // `then`).
+    if failure
+        .expected
+        .iter()
+        .any(|expected| expected == "a command")
+    {
+        const CLOSERS: [&str; 11] = [
+            "`then`", "`do`", "`in`", "`fi`", "`done`", "`esac`", "`else`", "`elif`", "`}`", "`)`",
+            "`;;`",
+        ];
+        let closers: Vec<&str> = failure
+            .expected
+            .iter()
+            .map(String::as_str)
+            .filter(|expected| CLOSERS.contains(expected))
+            .collect();
+        return match closers.as_slice() {
+            [] => format!("{found}, expected a command"),
+            _ => format!("{found}, expected {} or a command", closers.join(", ")),
+        };
+    }
+
+    match failure.expected.as_slice() {
+        [] => found,
+        [one] => format!("{found}, expected {one}"),
+        [first @ .., last] if failure.expected.len() <= 4 => {
+            format!("{found}, expected one of {}, or {last}", first.join(", "))
+        }
+        _ => found,
     }
 }
 
@@ -427,7 +592,7 @@ mod tests {
 
     #[test]
     fn the_table_of_2_8_1() {
-        let syntax = Error::from(ParseError::Unexpected);
+        let syntax = Error::from(ParseError::Unexpected(None));
         let special = Error::new(3, "x").in_utility(true);
         let utility = Error::new(3, "x").in_utility(false);
         let assignment = Error::from(ReadonlyError { name: "X".into() });
@@ -460,7 +625,9 @@ mod tests {
     fn the_status_of_an_exiting_shell() {
         assert_eq!(Error::expansion("x").outcome(SCRIPT).status, 2);
         assert_eq!(
-            Error::from(ParseError::Unexpected).outcome(SCRIPT).status,
+            Error::from(ParseError::Unexpected(None))
+                .outcome(SCRIPT)
+                .status,
             2
         );
         // The utility's own status.

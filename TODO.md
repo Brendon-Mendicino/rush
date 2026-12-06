@@ -155,3 +155,33 @@ Choices to confirm (status or behaviour unlike dash, or unlike bash):
 - [ ] `set -x` quotes the words like bash (`+ echo 'a b' ''`); dash prints them raw
 - [ ] `set -v` doesn't echo `eval` or `.` text
 - [ ] `fc`: an `fc -l` is entered in the history (only the `fc` that edits or re-executes is left out); `HISTSIZE` defaults to 500 (bash's), POSIX asks for at least 128
+
+## Diagnostics (rustc-like errors) and the POSIX mode
+- [x] Two modes: normal (default) and POSIX (`rush --posix`, `set -o posix`/`+o posix`, `POSIXLY_CORRECT` at startup; `ShellOption::Posix`, `diagnostic::set_posix`). In POSIX mode the errors are today's one line `rush: [<command>: ]<message>`; the test helpers start every shell with `--posix` (`shell_command`, `InteractiveShell::start`), `tests/diagnostics.rs` runs the normal mode
+- [x] Normal mode: `error: <message>`, ` --> origin:line:column`, the source line(s) with `^^^` under the cause and `---` under related places, drawn by `annotate-snippets` (`diagnostic::render`), coloured on a terminal unless `NO_COLOR`
+- [x] Locations without bookkeeping in the tokenizer: `source::Loc` is the address range of a node's text, `SourceText::span` turns it into offsets of the text that was parsed (`Located` on the AST); errors keep `Loc`s (`Error::at`/`secondary`) and resolve them when reported against the texts being run (`diagnostic::enter`/`source_of`) or their own (`in_source`)
+- [x] Runtime errors marked: command not found, expansion errors (the `${...}` or `$((...))` itself, else the word), readonly assignments, redirections (the word; also a file that can't be opened), built-in errors and `bi.report` (the whole command); origins of `eval`, `.`, functions, traps, backquotes, `-c`, scripts and stdin with line numbers
+- [x] Syntax errors marked: the furthest failure of the backtracking parser (`tokenizer::Failure`, noted by `next_if_type_in`, `reserved_word`, `cmd_name`, `parse`) with what was expected (`` unexpected `fi`, expected `then` or a command ``), the input end with the construct left open (`this `if` is never closed`, `Opened` guards), the `${` of a bad substitution. An input is incomplete only when the furthest failure is at the end (`if a; then fi` was taken for incomplete before)
+- [x] Alias substitution maps back to the text as written (`source::OffsetMap`, `SourceText::rewritten`): a snippet shows what the user typed
+- [x] The syntax tree dump only with `RUSH_DUMP_AST` set
+- [ ] A function's errors show the body printed back by `FunctionDefinition::body_text` (`<function f>:1:3`), not the lines where it was defined: keep the definition's text and line with the function
+- [ ] `LINENO` (POSIX): the line tracking of the executor (`lines_read`, `SourceText::first_line`) is there to build it on
+- [ ] An arithmetic error marks the whole `$((...))`: the evaluator could give the position in the expression (only exact when nothing in it was expanded)
+- [ ] `join_continuations` joins `\`+newline lines before parsing, so the line numbers after a continuation inside one buffer are one less than the file's
+- [ ] No test of the colours on a terminal: the pty helper keeps stderr on a pipe (checked by hand with `script -qec 'rush -c nosuch' /dev/null`)
+- [ ] The errors of the shell's own arguments (`rush --nope`) find the mode by looking for `--posix` before parsing them (`main`)
+- [ ] Gate the "choices to confirm" of the open questions on the POSIX mode where they differ from dash
+
+### Rework: offsets, a pure tokenizer, a `Diagnostics` struct
+The first version marks places by memory address (`source::Loc`), keeps the error tracking in the tokenizer (`ParseTrace`: `failure`, `open`, `bad_substitution`, `reached_end`) and reports through globals (the `POSIX` `AtomicBool`, the thread-local `SOURCES`). In steps, each one with the tests green:
+- [x] Lines and absolute offsets: a struct for the lines being read (`Lines`: one contiguous text, the start of each line, a `SourceId`, a base offset, whether the input is final), which `BufTokenizer` goes through line by line as now; `Token::start`/`end` become offsets in the whole text (the lines compacted together), and the token carries its `SourceId`
+- [ ] Spans from offsets: `Span { source, start, end }` replaces the address `Loc`; `SourceText` is found by id; `alias.rs` uses `token.start` instead of its pointer `base`; no `as_ptr` left in `src/`
+- [ ] A pure tokenizer: the parser becomes a struct whose rules take `&self`, with a `ParseErrors` collector (furthest failure, open constructs, bad substitution, reached end) filled by its own token helpers (`next_in`, `expect_in`, `peek_in`); the alias tracking moves to the parser and `final_input` to `Lines`; the tokenizer only reports lexical facts (a `$((`/backquote that ran into the end), and its clones share no state
+- [ ] `Diagnostics`, a struct owned by the shell (`Shell::diagnostics`), built from its state (the POSIX mode, `NO_COLOR`), holding the texts being run; every error is written through it (executor, built-ins through `bi.shell`, a default one in `main` before the shell exists)
+- [ ] When needed: a `start`/`end` (a `Span`) in each node of the AST instead of deriving it from its tokens, with one trait implemented by every node (e.g. `Spanned { fn span(&self) -> Span }`), so error reporting can read or act on any node the same way (today `Located` derives it from the tokens, only `ParamExpansion` stores its own)
+
+Notes from the review:
+- The lines must stay one buffer: a `$((...))`, a backquoted command or a quote spans lines and its token is one `&str` over them
+- An offset alone doesn't say which text it is in (here-document bodies, the inside of `$((...))` tokenized again, backquoted programs, `eval`/function/trap texts): hence the `SourceId`; a sub-slice of a text (`$((...))`) is tokenized with a base offset and keeps its parent's id
+- The colours are decided when writing (is that fd a terminal?), not once at startup: `2>file` or a built-in's redirected stderr change the destination
+- Whether an incomplete input means "read another line" stays the executor's decision (`more_input`); `Diagnostics` only formats and writes

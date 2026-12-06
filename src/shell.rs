@@ -115,6 +115,11 @@ pub enum ShellOption {
     Nolog,
     /// `-o vi`: vi-style line editing.
     Vi,
+    /// `-o posix` (`rush --posix`, `POSIXLY_CORRECT` at startup): the shell
+    /// keeps to POSIX where rush would go beyond it. Today it only picks the
+    /// error format: the one-line `rush: <message>` instead of the rustc-like
+    /// diagnostic with the source and a mark under what failed.
+    Posix,
 }
 
 /// What a trap is set on (`trap action condition`).
@@ -250,7 +255,7 @@ impl Value {
 
 impl ShellOption {
     /// Every option, in the order of `$-`.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Allexport,
         Self::Notify,
         Self::Noclobber,
@@ -265,6 +270,7 @@ impl ShellOption {
         Self::Ignoreeof,
         Self::Nolog,
         Self::Vi,
+        Self::Posix,
     ];
 
     /// The letter of `set -x`, if the option has one.
@@ -281,7 +287,7 @@ impl ShellOption {
             Self::Nounset => 'u',
             Self::Verbose => 'v',
             Self::Xtrace => 'x',
-            Self::Ignoreeof | Self::Nolog | Self::Vi => return None,
+            Self::Ignoreeof | Self::Nolog | Self::Vi | Self::Posix => return None,
         })
     }
 
@@ -302,6 +308,7 @@ impl ShellOption {
             Self::Ignoreeof => "ignoreeof",
             Self::Nolog => "nolog",
             Self::Vi => "vi",
+            Self::Posix => "posix",
         }
     }
 
@@ -602,6 +609,12 @@ impl Shell {
         let _ = self.env.assign("PPID", Pid::parent().as_raw().to_string());
         let _ = self.env.assign("OPTIND", "1");
 
+        // Like bash: `POSIXLY_CORRECT` in the environment at startup is
+        // `set -o posix`.
+        if self.env.get("POSIXLY_CORRECT").is_some() {
+            self.options.insert(ShellOption::Posix);
+        }
+
         // PWD: kept when it names the working directory the way `cd` would
         // have set it, otherwise the real path.
         let inherited = self.env.get("PWD").filter(|pwd| names_cwd(pwd)).is_some();
@@ -784,6 +797,11 @@ impl Shell {
         self.options.contains(&ShellOption::Noexec) && !self.is_interactive
     }
 
+    /// `set -o posix`: errors are the one-line messages of POSIX shells.
+    pub fn posix(&self) -> bool {
+        self.options.contains(&ShellOption::Posix)
+    }
+
     /// Whether an option is on.
     pub fn has_option(&self, opt: ShellOption) -> bool {
         self.options.contains(&opt)
@@ -796,6 +814,7 @@ impl Shell {
         match opt {
             ShellOption::Monitor => return self.set_monitor(on),
             ShellOption::Allexport => self.env.allexport = on,
+            ShellOption::Posix => crate::diagnostic::set_posix(on),
             _ => {}
         }
 
