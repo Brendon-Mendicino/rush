@@ -4,10 +4,10 @@
 //!
 //! Every text the shell parses has a [`SourceId`], and every token says which
 //! text it is in and where (`Token::source`, `start`, `end`: offsets in the
-//! whole text, the lines one after the other). A node of the syntax tree is a
-//! [`Span`] made of its tokens' ([`Spanned`]); the [`SourceText`] with the
-//! same id turns it into the range of the text as written
-//! ([`SourceText::range`]).
+//! whole text, the lines one after the other). Every node of the syntax tree
+//! keeps the [`Span`] from its first token to its last ([`Spanned`]); the
+//! [`SourceText`] with the same id turns it into the range of the text as
+//! written ([`SourceText::range`]).
 
 use std::{
     fmt,
