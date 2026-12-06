@@ -249,30 +249,41 @@ pub enum List<'a> {
 pub struct AndList<'a> {
     pub left: Box<OpList<'a>>,
     pub right: Box<OpList<'a>>,
+    /// From the start of `left` to the end of `right`.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct OrList<'a> {
     pub left: Box<OpList<'a>>,
     pub right: Box<OpList<'a>>,
+    /// From the start of `left` to the end of `right`.
+    pub span: Span,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Pipeline<'a> {
     pub cmds: Vec<Command<'a>>,
     pub negated: bool,
+    /// From the `!` or the first command to the last command.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct SequentialList<'a> {
     pub left: Option<Box<List<'a>>>,
     pub right: Box<OpList<'a>>,
+    /// From the start of `left` (or `right`) to the end of `right`: not the
+    /// `;` or the newline after it.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct AsyncList<'a> {
     pub left: Option<Box<List<'a>>>,
     pub right: Box<OpList<'a>>,
+    /// From the start of `left` (or `right`) to the `&` after `right`.
+    pub span: Span,
 }
 
 /// `{ list; }` (§2.9.4.1): the list runs in the current shell environment.
@@ -390,14 +401,19 @@ pub struct UntilClause<'a> {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CompleteCommands<'a> {
     pub commands: Vec<List<'a>>,
+    /// From the first command to the last; none is the place where the input
+    /// ends.
+    pub span: Span,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ThisProgram<'a> {
     pub child: CompleteCommands<'a>,
+    /// Its commands' (the empty lines around them are not in it).
+    pub span: Span,
 }
 
 // ------------------------------------
@@ -879,6 +895,13 @@ stored_span!(
     WhileClause,
     UntilClause,
     FunctionDefinition,
+    Pipeline,
+    AndList,
+    OrList,
+    SequentialList,
+    AsyncList,
+    CompleteCommands,
+    ThisProgram,
 );
 
 impl Spanned for Command<'_> {
@@ -933,34 +956,22 @@ impl Spanned for CmdSuf<'_> {
     }
 }
 
-// The lists: from their first command to their last. TODO: stored, with the
-// `!` of a pipeline and the `&` of an async list (step 3).
-
-impl Spanned for Pipeline<'_> {
-    fn span(&self) -> Span {
-        let first = self.cmds.first().expect("a pipeline has a command");
-        let last = self.cmds.last().expect("a pipeline has a command");
-        first.span().to(last.span())
-    }
-}
-
 impl Spanned for OpList<'_> {
     fn span(&self) -> Span {
         match self {
-            Self::AndList(AndList { left, right }) | Self::OrList(OrList { left, right }) => {
-                left.span().to(right.span())
-            }
-            Self::Pipeline(pipeline) => pipeline.span(),
+            Self::AndList(list) => list.span,
+            Self::OrList(list) => list.span,
+            Self::Pipeline(pipeline) => pipeline.span,
         }
     }
 }
 
 impl Spanned for List<'_> {
     fn span(&self) -> Span {
-        let (Self::SequentialList(SequentialList { left, right })
-        | Self::AsyncList(AsyncList { left, right })) = self;
-        left.as_ref()
-            .map_or(right.span(), |left| left.span().to(right.span()))
+        match self {
+            Self::SequentialList(list) => list.span,
+            Self::AsyncList(list) => list.span,
+        }
     }
 }
 
@@ -1303,11 +1314,27 @@ impl fmt::Display for ParseError {
     }
 }
 
-impl<'a> From<SequentialList<'a>> for AsyncList<'a> {
-    fn from(value: SequentialList<'a>) -> Self {
+impl<'a> SequentialList<'a> {
+    /// `right` after `left`, when there is one.
+    fn new(left: Option<List<'a>>, right: OpList<'a>) -> Self {
+        let span = left
+            .as_ref()
+            .map_or(right.span(), |left| left.span().to(right.span()));
         Self {
-            left: value.left,
-            right: value.right,
+            left: left.map(Box::new),
+            right: Box::new(right),
+            span,
+        }
+    }
+}
+
+impl<'a> AsyncList<'a> {
+    /// `list` followed by the `&` at `amp`.
+    fn new(list: SequentialList<'a>, amp: Span) -> Self {
+        Self {
+            left: list.left,
+            right: list.right,
+            span: list.span.to(amp),
         }
     }
 }
@@ -1426,9 +1453,20 @@ impl SyntaxTree {
 
         self.linebreak(&sub_tok);
 
-        if self.next_is_eof(&sub_tok) {
+        if let Some(eof) = self
+            .peek(&sub_tok)
+            .filter(|token| token.t_type == TokenType::Eof)
+        {
             tok.merge(sub_tok);
-            return Some(ThisProgram::default());
+            // No command: the place where the input ends.
+            let span = Span::new(eof.source, eof.start, eof.start);
+            return Some(ThisProgram {
+                child: CompleteCommands {
+                    commands: Vec::new(),
+                    span,
+                },
+                span,
+            });
         }
 
         let complete_commands = self.complete_commands(&sub_tok)?;
@@ -1438,6 +1476,7 @@ impl SyntaxTree {
         tok.merge(sub_tok);
 
         Some(ThisProgram {
+            span: complete_commands.span,
             child: complete_commands,
         })
     }
@@ -1456,6 +1495,7 @@ impl SyntaxTree {
         let complete_command = self.complete_command(tok)?;
 
         let mut retval = CompleteCommands {
+            span: complete_command.span(),
             commands: vec![complete_command],
         };
 
@@ -1470,6 +1510,7 @@ impl SyntaxTree {
                 break;
             };
 
+            retval.span = retval.span.to(complete_command.span());
             retval.commands.push(complete_command);
 
             tok.merge(sub_tok);
@@ -1494,7 +1535,9 @@ impl SyntaxTree {
         // Only a final `&` runs the last and-or list in the background; a `;`
         // ends it like a newline.
         match self.separator_op(tok) {
-            Some(sep) if sep.t_type == TokenType::Andper => Some(List::AsyncList(list.into())),
+            Some(sep) if sep.t_type == TokenType::Andper => {
+                Some(List::AsyncList(AsyncList::new(list, sep.span())))
+            }
             _ => Some(List::SequentialList(list)),
         }
     }
@@ -1512,10 +1555,7 @@ impl SyntaxTree {
     {
         let first_op_list = self.and_or(tok)?;
 
-        let mut retval = SequentialList {
-            left: None,
-            right: Box::new(first_op_list),
-        };
+        let mut retval = SequentialList::new(None, first_op_list);
         // Check if there are other sequential list to concatenate to the return value
         loop {
             // If the next token is not what we expect don't advance the tokenizer
@@ -1530,19 +1570,13 @@ impl SyntaxTree {
                 break;
             };
 
-            let rotated_list = if sep.t_type == TokenType::Andper {
-                SequentialList {
-                    left: Some(Box::new(List::AsyncList(retval.into()))),
-                    right: Box::new(next_op_list),
-                }
+            let left = if sep.t_type == TokenType::Andper {
+                List::AsyncList(AsyncList::new(retval, sep.span()))
             } else {
-                SequentialList {
-                    left: Some(Box::new(List::SequentialList(retval))),
-                    right: Box::new(next_op_list),
-                }
+                List::SequentialList(retval)
             };
 
-            retval = rotated_list;
+            retval = SequentialList::new(Some(left), next_op_list);
 
             tok.merge(sub_tok);
         }
@@ -1589,14 +1623,17 @@ impl SyntaxTree {
                 break;
             };
 
+            let span = retval.span().to(rhs_pipeline.span);
             retval = match next_token.t_type {
                 TokenType::AndAnd => OpList::AndList(AndList {
                     left: Box::new(retval),
                     right: Box::new(OpList::Pipeline(rhs_pipeline)),
+                    span,
                 }),
                 TokenType::OrOr => OpList::OrList(OrList {
                     left: Box::new(retval),
                     right: Box::new(OpList::Pipeline(rhs_pipeline)),
+                    span,
                 }),
                 _ => unreachable!("Should not be here!"),
             };
@@ -1620,11 +1657,14 @@ impl SyntaxTree {
     {
         let sub_tok = tok.clone();
 
-        let has_bang = self.next_if_type(&sub_tok, TokenType::Bang).is_some();
+        let bang = self.next_if_type(&sub_tok, TokenType::Bang);
 
         let mut pipe_sequence = self.pipe_sequence(&sub_tok)?;
 
-        pipe_sequence.negated = has_bang;
+        if let Some(bang) = bang {
+            pipe_sequence.negated = true;
+            pipe_sequence.span = bang.span().to(pipe_sequence.span);
+        }
 
         tok.merge(sub_tok);
 
@@ -1645,6 +1685,7 @@ impl SyntaxTree {
         let first_command = self.command(tok)?;
 
         let mut retval = Pipeline {
+            span: first_command.span(),
             cmds: vec![first_command],
             negated: false,
         };
@@ -1666,6 +1707,7 @@ impl SyntaxTree {
                 break;
             };
 
+            retval.span = retval.span.to(next_command.span());
             retval.cmds.push(next_command);
 
             tok.merge(sub_tok);
@@ -1804,7 +1846,7 @@ impl SyntaxTree {
         {
             tok.merge(sub_tok);
 
-            return Some(List::AsyncList(term.into()));
+            return Some(List::AsyncList(AsyncList::new(term, sep.span())));
         }
 
         tok.merge(sub_tok);
@@ -1825,10 +1867,7 @@ impl SyntaxTree {
     {
         let and_or = self.and_or(tok)?;
 
-        let mut retval = SequentialList {
-            left: None,
-            right: Box::new(and_or),
-        };
+        let mut retval = SequentialList::new(None, and_or);
 
         // Check if there are other sequential list to concatenate to the return value
         loop {
@@ -1844,19 +1883,13 @@ impl SyntaxTree {
                 break;
             };
 
-            let rotated_list = if sep.t_type == TokenType::Andper {
-                SequentialList {
-                    left: Some(Box::new(List::AsyncList(retval.into()))),
-                    right: Box::new(next_op_list),
-                }
+            let left = if sep.t_type == TokenType::Andper {
+                List::AsyncList(AsyncList::new(retval, sep.span()))
             } else {
-                SequentialList {
-                    left: Some(Box::new(List::SequentialList(retval))),
-                    right: Box::new(next_op_list),
-                }
+                List::SequentialList(retval)
             };
 
-            retval = rotated_list;
+            retval = SequentialList::new(Some(left), next_op_list);
 
             tok.merge(sub_tok);
         }
@@ -4449,5 +4482,55 @@ mod tests {
             panic!("{elif:?}");
         };
         assert_eq!(spanned(input, other.as_ref()), "else e");
+    }
+
+    /// The program `input` is.
+    fn program(input: &str) -> ThisProgram<'_> {
+        let tok = crate::tokenizer::BufTokenizer::from_text(input);
+        SyntaxTree::new().program(&tok).expect(input)
+    }
+
+    #[test]
+    fn lists_span_their_commands_and_the_ampersand() {
+        for (input, expected) in [
+            ("a", "a"),
+            ("! a | b", "! a | b"),
+            ("a && b || c", "a && b || c"),
+            ("a; b", "a; b"),
+            ("a; b;", "a; b"),
+            ("a; b &", "a; b &"),
+            ("a & b", "a & b"),
+            ("\n\na\nb &\n\n", "a\nb &"),
+            ("a |\n b", "a |\n b"),
+        ] {
+            assert_eq!(spanned(input, &program(input)), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn the_parts_of_lists_have_their_span() {
+        let input = "a & ! b | c && d";
+        let program = program(input);
+        let [List::SequentialList(list)] = program.child.commands.as_slice() else {
+            panic!("{program:?}");
+        };
+        assert_eq!(spanned(input, list.left.as_deref().unwrap()), "a &");
+
+        let OpList::AndList(and) = list.right.as_ref() else {
+            panic!("{list:?}");
+        };
+        assert_eq!(spanned(input, and), "! b | c && d");
+        assert_eq!(spanned(input, and.left.as_ref()), "! b | c");
+        assert_eq!(spanned(input, and.right.as_ref()), "d");
+    }
+
+    #[test]
+    fn an_empty_program_is_where_the_input_ends() {
+        for input in ["", "\n\n", "  # comment\n"] {
+            let program = program(input);
+            assert!(program.child.commands.is_empty());
+            assert_eq!(program.span.start, program.span.end, "{input:?}");
+            assert!(program.span.end <= input.len(), "{input:?}");
+        }
     }
 }
