@@ -481,6 +481,8 @@ struct SimpleCommand {
     redirections: Vec<Redirection>,
     /// The `VAR=x` prefixes: name and expanded value.
     envs: Vec<(String, String)>,
+    /// Where each of `envs` is, in the same order.
+    env_spans: Vec<Span>,
     /// The built-in the command name names, if any.
     builtin: Option<BuiltinDef>,
     /// The source of the function the command name names, if any (never with
@@ -927,6 +929,19 @@ impl Drop for LoopGuard<'_> {
     }
 }
 
+impl SimpleCommand {
+    /// The error of a readonly variable among the prefixes, marked there.
+    fn readonly_prefix(&self, e: ReadonlyError) -> Error {
+        let span = self
+            .envs
+            .iter()
+            .zip(&self.env_spans)
+            .find(|((name, _), _)| *name == e.name)
+            .map(|(_, &span)| span);
+        Error::from(e).at(span, "readonly")
+    }
+}
+
 impl Executor {
     /// Run the shell as invoked: a script, a `-c` string or the standard input,
     /// to the end. The result is the shell's exit status, the one of its last
@@ -1097,7 +1112,7 @@ impl Executor {
             Kind::Special => {
                 for (name, value) in assignments {
                     if let Err(e) = self.shell.env.assign(name, value) {
-                        return self.handle(e.into(), false);
+                        return self.handle(cmd.readonly_prefix(e), false);
                     }
                 }
                 Vec::new()
@@ -1130,7 +1145,7 @@ impl Executor {
         };
         let result = match result {
             Ok(result) => result,
-            Err(e) => return self.handle(e.into(), false),
+            Err(e) => return self.handle(cmd.readonly_prefix(e), false),
         };
 
         // What failed is an error of this utility, a special built-in's unless
@@ -1736,7 +1751,7 @@ impl Executor {
         for value in values {
             // A readonly variable: a variable assignment error.
             if let Err(e) = executor.shell.env.assign(clause.name, value) {
-                return executor.handle(e.into(), false);
+                return executor.handle(Error::from(e).at(clause.name_span, "readonly"), false);
             }
 
             status = match loop_step(executor.list(&clause.body)) {
@@ -2080,6 +2095,7 @@ impl Executor {
                 expansion::assignment(&var.value, self).map_err(|e| e.at(var.span(), ""))?,
             ));
         }
+        let env_spans = cmd.envs.iter().map(Spanned::span).collect();
 
         Ok(Some(SimpleCommand {
             program,
@@ -2093,6 +2109,7 @@ impl Executor {
             arguments: fields.collect(),
             redirections,
             envs,
+            env_spans,
             builtin,
             function,
             plain,
@@ -2195,7 +2212,7 @@ impl Executor {
             .map(|(name, value)| (name.as_str(), value.clone()));
         let saved = match self.shell.set_vars(vars) {
             Ok(saved) => saved,
-            Err(e) => return self.handle(e.into(), false),
+            Err(e) => return self.handle(cmd.readonly_prefix(e), false),
         };
 
         let positional = mem::replace(&mut self.shell.positional, cmd.arguments.clone());
@@ -2390,6 +2407,7 @@ impl Executor {
             Command::Compound {
                 command,
                 redirections,
+                ..
             } => self.compound(command, redirections, state),
             Command::Function(definition) => {
                 CommandRun::Done(self.define_function(definition, state.in_pipeline))

@@ -166,6 +166,35 @@ fn a_readonly_assignment() {
 }
 
 #[test]
+fn a_readonly_loop_variable_is_marked() {
+    let output = run_shell_normal("readonly i\nfor i in a; do :; done\n");
+
+    assert!(
+        stderr(&output).contains("2 | for i in a; do :; done\n  |     ^ readonly\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_readonly_prefix_is_marked() {
+    // A special built-in, a regular one, a function.
+    for command in ["x=1 :", "x=1 cd .", "f() { :; }; x=1 f"] {
+        let output = run_shell_normal(&format!("readonly x\n{command}\n"));
+        let at = command.find("x=1").unwrap();
+
+        assert!(
+            stderr(&output).contains(&format!(
+                "2 | {command}\n  | {}^^^ readonly\n",
+                " ".repeat(at)
+            )),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn redirection_errors_mark_their_word() {
     let output = run_shell_normal("echo hi >/nonexistent/x\necho 1 >&$EMPTY\n");
     let err = stderr(&output);

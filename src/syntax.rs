@@ -190,6 +190,8 @@ pub struct Word<'a> {
 pub struct SimpleAssignment<'a> {
     pub redirections: Vec<Redirect<'a>>,
     pub envs: Vec<AssignmentWord<'a>>,
+    /// From the first assignment or redirection to the last.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +200,8 @@ pub struct UnsubCommand<'a> {
     pub arguments: Vec<Word<'a>>,
     pub redirections: Vec<Redirect<'a>>,
     pub envs: Vec<AssignmentWord<'a>>,
+    /// From the first prefix (or the name) to the last word or redirection.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +213,8 @@ pub enum Command<'a> {
     Compound {
         command: CompoundCommand<'a>,
         redirections: Vec<Redirect<'a>>,
+        /// The command and its redirections.
+        span: Span,
     },
     /// `fname ( ) compound_command [redirect_list]` (§2.9.5).
     Function(FunctionDefinition<'a>),
@@ -273,6 +279,8 @@ pub struct AsyncList<'a> {
 #[derive(Debug, Clone)]
 pub struct BraceGroup<'a> {
     pub list: Box<List<'a>>,
+    /// From the `{` to the `}`.
+    pub span: Span,
 }
 
 /// `name() compound_command [redirections]` (§2.9.5). The redirections belong
@@ -283,13 +291,15 @@ pub struct FunctionDefinition<'a> {
     pub name: &'a str,
     pub body: CompoundCommand<'a>,
     pub redirections: Vec<Redirect<'a>>,
+    /// From the name to the end of the body and its redirections.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct Subshell<'a> {
-    pub open_round: Token<'a>,
-    pub close_round: Token<'a>,
     pub seq_list: Box<List<'a>>,
+    /// From the `(` to the `)`.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +307,8 @@ pub struct IfClause<'a> {
     pub condition: List<'a>,
     pub body: List<'a>,
     pub else_part: Option<Box<ElsePart<'a>>>,
+    /// From the `if` to the `fi`.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -304,11 +316,16 @@ pub struct ElifClause<'a> {
     pub condition: List<'a>,
     pub body: List<'a>,
     pub else_part: Option<Box<ElsePart<'a>>>,
+    /// From the `elif` to the end of its body or of its own else part (the
+    /// `fi` is the `if`'s).
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct ElseClause<'a> {
     pub body: List<'a>,
+    /// From the `else` to the end of its body.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -322,11 +339,15 @@ pub enum ElsePart<'a> {
 pub struct ForClause<'a> {
     /// The loop variable: a valid name (rule 5).
     pub name: &'a str,
+    /// Where the name is.
+    pub name_span: Span,
     /// The words after `in`. `None` without `in`: the loop goes over the
     /// positional parameters (`"$@"`). Empty with `in` and no word
     /// (`for x in; do`): the body never runs.
     pub wordlist: Option<Vec<Word<'a>>>,
     pub body: List<'a>,
+    /// From the `for` to the `done`.
+    pub span: Span,
 }
 
 /// `case word in pattern|pattern) list;; ... esac` (§2.9.4.3).
@@ -334,6 +355,8 @@ pub struct ForClause<'a> {
 pub struct CaseClause<'a> {
     pub word: Word<'a>,
     pub items: Vec<CaseItem<'a>>,
+    /// From the `case` to the `esac`.
+    pub span: Span,
 }
 
 /// `(pattern|pattern) list ;;`: the `(` and the `;;` of the last item are
@@ -344,6 +367,9 @@ pub struct CaseItem<'a> {
     pub patterns: Vec<Word<'a>>,
     /// `None` for an empty body: `a) ;;`.
     pub body: Option<List<'a>>,
+    /// From the `(` or the first pattern to the `;;` (without one, to the
+    /// end of the body, or the `)` of an empty body).
+    pub span: Span,
 }
 
 /// `while condition; do body; done` (§2.9.4.4).
@@ -351,6 +377,8 @@ pub struct CaseItem<'a> {
 pub struct WhileClause<'a> {
     pub condition: List<'a>,
     pub body: List<'a>,
+    /// From the `while` to the `done`.
+    pub span: Span,
 }
 
 /// `until condition; do body; done` (§2.9.4.5).
@@ -358,6 +386,8 @@ pub struct WhileClause<'a> {
 pub struct UntilClause<'a> {
     pub condition: List<'a>,
     pub body: List<'a>,
+    /// From the `until` to the `done`.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -822,13 +852,115 @@ impl Spanned for Redirect<'_> {
     }
 }
 
-impl Spanned for UnsubCommand<'_> {
+/// The spans of the nodes that keep one.
+macro_rules! stored_span {
+    ($($node:ident),* $(,)?) => {
+        $(
+            impl Spanned for $node<'_> {
+                fn span(&self) -> Span {
+                    self.span
+                }
+            }
+        )*
+    };
+}
+
+stored_span!(
+    SimpleAssignment,
+    UnsubCommand,
+    BraceGroup,
+    Subshell,
+    ForClause,
+    CaseClause,
+    CaseItem,
+    IfClause,
+    ElifClause,
+    ElseClause,
+    WhileClause,
+    UntilClause,
+    FunctionDefinition,
+);
+
+impl Spanned for Command<'_> {
     fn span(&self) -> Span {
-        let words = self.envs.iter().map(Spanned::span);
-        let words = words.chain([self.program.span()]);
-        let words = words.chain(self.arguments.iter().map(Spanned::span));
-        let all = words.chain(self.redirections.iter().map(Spanned::span));
-        all.reduce(Span::to).expect("a command has a name")
+        match self {
+            Self::SimpleAssignment(assignment) => assignment.span,
+            Self::UnsubCommand(command) => command.span,
+            Self::Compound { span, .. } => *span,
+            Self::Function(definition) => definition.span,
+        }
+    }
+}
+
+impl Spanned for CompoundCommand<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Self::BraceGroup(group) => group.span,
+            Self::Subshell(subshell) => subshell.span,
+            Self::For(clause) => clause.span,
+            Self::Case(clause) => clause.span,
+            Self::If(clause) => clause.span,
+            Self::While(clause) => clause.span,
+            Self::Until(clause) => clause.span,
+        }
+    }
+}
+
+impl Spanned for ElsePart<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Self::Elif(clause) => clause.span,
+            Self::Else(clause) => clause.span,
+        }
+    }
+}
+
+impl Spanned for CmdPre<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Self::AssignmentWord(assignment) => assignment.span,
+            Self::Redirect(redirect) => redirect.span(),
+        }
+    }
+}
+
+impl Spanned for CmdSuf<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Self::Word(word) => word.span,
+            Self::Redirect(redirect) => redirect.span(),
+        }
+    }
+}
+
+// The lists: from their first command to their last. TODO: stored, with the
+// `!` of a pipeline and the `&` of an async list (step 3).
+
+impl Spanned for Pipeline<'_> {
+    fn span(&self) -> Span {
+        let first = self.cmds.first().expect("a pipeline has a command");
+        let last = self.cmds.last().expect("a pipeline has a command");
+        first.span().to(last.span())
+    }
+}
+
+impl Spanned for OpList<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Self::AndList(AndList { left, right }) | Self::OrList(OrList { left, right }) => {
+                left.span().to(right.span())
+            }
+            Self::Pipeline(pipeline) => pipeline.span(),
+        }
+    }
+}
+
+impl Spanned for List<'_> {
+    fn span(&self) -> Span {
+        let (Self::SequentialList(SequentialList { left, right })
+        | Self::AsyncList(AsyncList { left, right })) = self;
+        left.as_ref()
+            .map_or(right.span(), |left| left.span().to(right.span()))
     }
 }
 
@@ -1099,6 +1231,7 @@ impl fmt::Display for Command<'_> {
             Command::Compound {
                 command,
                 redirections,
+                ..
             } => {
                 write!(f, "{command}")?;
                 for redirect in redirections {
@@ -1565,10 +1698,14 @@ impl SyntaxTree {
 
         if let Some(command) = self.compound_command(tok) {
             let redirections = self.redirect_list(tok).unwrap_or_default();
+            let span = redirections
+                .last()
+                .map_or(command.span(), |last| command.span().to(last.span()));
 
             return Some(Command::Compound {
                 command,
                 redirections,
+                span,
             });
         }
 
@@ -1640,9 +1777,8 @@ impl SyntaxTree {
         tok.merge(sub_tok);
 
         Some(Subshell {
-            open_round,
-            close_round,
             seq_list: Box::new(compound_list),
+            span: open_round.span().to(close_round.span()),
         })
     }
 
@@ -1745,7 +1881,7 @@ impl SyntaxTree {
 
         let at = self.reserved_word(&sub_tok, ReservedWord::For)?;
         let _open = self.errors.enter(at, "`for`");
-        let name = self.name(&sub_tok)?;
+        let (name, name_span) = self.name(&sub_tok)?;
 
         // `linebreak in` only when an `in` follows: otherwise the newlines are
         // the `sequential_sep` of `for x <newline> do`.
@@ -1762,14 +1898,16 @@ impl SyntaxTree {
             None
         };
 
-        let body = self.do_group(&sub_tok)?;
+        let (body, done) = self.do_group(&sub_tok)?;
 
         tok.merge(sub_tok);
 
         Some(ForClause {
             name,
+            name_span,
             wordlist,
             body,
+            span: at.to(done),
         })
     }
 
@@ -1782,8 +1920,8 @@ impl SyntaxTree {
     ///
     /// Rule 5: the word must be a valid name, unquoted (`for 1x` and `for 'x'`
     /// are syntax errors, like in dash). A reserved word is one too
-    /// (`for do in a`).
-    pub fn name<'a, T>(&self, tok: &T) -> Option<&'a str>
+    /// (`for do in a`). The name, and where it is.
+    pub fn name<'a, T>(&self, tok: &T) -> Option<(&'a str, Span)>
     where
         T: Tokenizer<'a>,
     {
@@ -1794,7 +1932,7 @@ impl SyntaxTree {
 
         tok.merge(sub_tok);
 
-        Some(name)
+        Some((name, word.span))
     }
 
     /// BNF:
@@ -1853,11 +1991,15 @@ impl SyntaxTree {
         self.r#in(&sub_tok)?;
         self.linebreak(&sub_tok);
         let items = self.case_list_ns(&sub_tok);
-        self.reserved_word(&sub_tok, ReservedWord::Esac)?;
+        let esac = self.reserved_word(&sub_tok, ReservedWord::Esac)?;
 
         tok.merge(sub_tok);
 
-        Some(CaseClause { word, items })
+        Some(CaseClause {
+            word,
+            items,
+            span: at.to(esac),
+        })
     }
 
     /// BNF:
@@ -1923,7 +2065,8 @@ impl SyntaxTree {
     {
         let sub_tok = tok.clone();
 
-        let paren = self.next_if_type(&sub_tok, TokenType::OpenRound).is_some();
+        let open = self.next_if_type(&sub_tok, TokenType::OpenRound);
+        let paren = open.is_some();
         if !paren
             && self
                 .reserved_word(&sub_tok.clone(), ReservedWord::Esac)
@@ -1933,7 +2076,7 @@ impl SyntaxTree {
         }
 
         let patterns = self.pattern(&sub_tok)?;
-        self.next_if_type(&sub_tok, TokenType::CloseRound)?;
+        let close = self.next_if_type(&sub_tok, TokenType::CloseRound)?;
 
         let body = self.compound_list(&sub_tok);
         if body.is_none() {
@@ -1942,7 +2085,13 @@ impl SyntaxTree {
 
         tok.merge(sub_tok);
 
-        Some(CaseItem { patterns, body })
+        let start = open.map_or(patterns[0].span, |open| open.span());
+        let end = body.as_ref().map_or(close.span(), Spanned::span);
+        Some(CaseItem {
+            patterns,
+            body,
+            span: start.to(end),
+        })
     }
 
     /// BNF:
@@ -1960,12 +2109,13 @@ impl SyntaxTree {
     {
         let sub_tok = tok.clone();
 
-        let item = self.case_item_ns(&sub_tok)?;
-        self.next_if_type(&sub_tok, TokenType::Dsemi)?;
+        let mut item = self.case_item_ns(&sub_tok)?;
+        let dsemi = self.next_if_type(&sub_tok, TokenType::Dsemi)?;
         self.linebreak(&sub_tok);
 
         tok.merge(sub_tok);
 
+        item.span = item.span.to(dsemi.span());
         Some(item)
     }
 
@@ -2020,7 +2170,7 @@ impl SyntaxTree {
         self.reserved_word(&sub_tok, ReservedWord::Then)?;
         let body = self.compound_list(&sub_tok)?;
         let else_part = self.else_part(&sub_tok).map(Box::new);
-        self.reserved_word(&sub_tok, ReservedWord::Fi)?;
+        let fi = self.reserved_word(&sub_tok, ReservedWord::Fi)?;
 
         tok.merge(sub_tok);
 
@@ -2028,6 +2178,7 @@ impl SyntaxTree {
             condition,
             body,
             else_part,
+            span: at.to(fi),
         })
     }
 
@@ -2045,22 +2196,25 @@ impl SyntaxTree {
     {
         let sub_tok = tok.clone();
 
-        let else_part = if self.reserved_word(&sub_tok, ReservedWord::Elif).is_some() {
+        let else_part = if let Some(at) = self.reserved_word(&sub_tok, ReservedWord::Elif) {
             let condition = self.compound_list(&sub_tok)?;
             self.reserved_word(&sub_tok, ReservedWord::Then)?;
             let body = self.compound_list(&sub_tok)?;
             let else_part = self.else_part(&sub_tok).map(Box::new);
+            let end = else_part.as_ref().map_or(body.span(), |part| part.span());
 
             ElsePart::Elif(ElifClause {
                 condition,
                 body,
                 else_part,
+                span: at.to(end),
             })
         } else {
-            self.reserved_word(&sub_tok, ReservedWord::Else)?;
+            let at = self.reserved_word(&sub_tok, ReservedWord::Else)?;
             let body = self.compound_list(&sub_tok)?;
+            let span = at.to(body.span());
 
-            ElsePart::Else(ElseClause { body })
+            ElsePart::Else(ElseClause { body, span })
         };
 
         tok.merge(sub_tok);
@@ -2083,11 +2237,15 @@ impl SyntaxTree {
         let at = self.reserved_word(&sub_tok, ReservedWord::While)?;
         let _open = self.errors.enter(at, "`while`");
         let condition = self.compound_list(&sub_tok)?;
-        let body = self.do_group(&sub_tok)?;
+        let (body, done) = self.do_group(&sub_tok)?;
 
         tok.merge(sub_tok);
 
-        Some(WhileClause { condition, body })
+        Some(WhileClause {
+            condition,
+            body,
+            span: at.to(done),
+        })
     }
 
     /// BNF:
@@ -2105,11 +2263,15 @@ impl SyntaxTree {
         let at = self.reserved_word(&sub_tok, ReservedWord::Until)?;
         let _open = self.errors.enter(at, "`until`");
         let condition = self.compound_list(&sub_tok)?;
-        let body = self.do_group(&sub_tok)?;
+        let (body, done) = self.do_group(&sub_tok)?;
 
         tok.merge(sub_tok);
 
-        Some(UntilClause { condition, body })
+        Some(UntilClause {
+            condition,
+            body,
+            span: at.to(done),
+        })
     }
 
     /// BNF:
@@ -2124,7 +2286,7 @@ impl SyntaxTree {
     {
         let sub_tok = tok.clone();
 
-        let name = self.fname(&sub_tok)?;
+        let (name, at) = self.fname(&sub_tok)?;
         self.next_if_type(&sub_tok, TokenType::OpenRound)?;
         self.next_if_type(&sub_tok, TokenType::CloseRound)?;
         self.linebreak(&sub_tok);
@@ -2132,10 +2294,12 @@ impl SyntaxTree {
 
         tok.merge(sub_tok);
 
+        let end = redirections.last().map_or(body.span(), Spanned::span);
         Some(FunctionDefinition {
             name,
             body,
             redirections,
+            span: at.to(end),
         })
     }
 
@@ -2166,8 +2330,8 @@ impl SyntaxTree {
     /// Rule 8: a valid name, unquoted, that is not a reserved word. Like dash
     /// (`Bad function name`, a syntax error) the name of a special built-in is
     /// refused too: bash accepts it, but the built-in would be called anyway
-    /// (§2.9.1 looks it up before the functions).
-    pub fn fname<'a, T>(&self, tok: &T) -> Option<&'a str>
+    /// (§2.9.1 looks it up before the functions). The name, and where it is.
+    pub fn fname<'a, T>(&self, tok: &T) -> Option<(&'a str, Span)>
     where
         T: Tokenizer<'a>,
     {
@@ -2180,7 +2344,7 @@ impl SyntaxTree {
 
         tok.merge(sub_tok);
 
-        Some(name)
+        Some((name, word.span))
     }
 
     /// BNF:
@@ -2198,12 +2362,13 @@ impl SyntaxTree {
         let at = self.reserved_word(&sub_tok, ReservedWord::Lbrace)?;
         let _open = self.errors.enter(at, "`{`");
         let list = self.compound_list(&sub_tok)?;
-        self.reserved_word(&sub_tok, ReservedWord::Rbrace)?;
+        let close = self.reserved_word(&sub_tok, ReservedWord::Rbrace)?;
 
         tok.merge(sub_tok);
 
         Some(BraceGroup {
             list: Box::new(list),
+            span: at.to(close),
         })
     }
 
@@ -2213,7 +2378,9 @@ impl SyntaxTree {
     /// do_group ::= Do compound_list Done              Apply rule 6
     ///            ;
     /// ```
-    pub fn do_group<'a, T>(&self, tok: &T) -> Option<List<'a>>
+    ///
+    /// The body, and where its `done` is (the end of the loop).
+    pub fn do_group<'a, T>(&self, tok: &T) -> Option<(List<'a>, Span)>
     where
         T: Tokenizer<'a>,
     {
@@ -2222,11 +2389,11 @@ impl SyntaxTree {
         let at = self.reserved_word(&sub_tok, ReservedWord::Do)?;
         let _open = self.errors.enter(at, "`do`");
         let body = self.compound_list(&sub_tok)?;
-        self.reserved_word(&sub_tok, ReservedWord::Done)?;
+        let done = self.reserved_word(&sub_tok, ReservedWord::Done)?;
 
         tok.merge(sub_tok);
 
-        Some(body)
+        Some((body, done))
     }
 
     /// BNF:
@@ -2252,6 +2419,15 @@ impl SyntaxTree {
                 vec![]
             };
 
+            // In the order of the text: the prefixes, the word, the suffixes.
+            let span = Span::join(
+                cmd_prefix
+                    .iter()
+                    .map(|prefix| Some(prefix.span()))
+                    .chain([cmd_word.as_ref().map(Spanned::span)])
+                    .chain(cmd_suffix.iter().map(|suffix| Some(suffix.span()))),
+            )?;
+
             let mut args = Vec::with_capacity(16);
             let mut redirections = Vec::with_capacity(16);
             let mut assignments = Vec::with_capacity(16);
@@ -2276,17 +2452,22 @@ impl SyntaxTree {
                     arguments: args,
                     redirections,
                     envs: assignments,
+                    span,
                 }))
             } else {
                 Some(Command::SimpleAssignment(SimpleAssignment {
                     redirections,
                     envs: assignments,
+                    span,
                 }))
             };
         }
 
         if let Some(cmd_name) = self.cmd_name(tok) {
             let cmd_suffix = self.cmd_suffix(tok);
+            let span = cmd_suffix
+                .last()
+                .map_or(cmd_name.span, |last| cmd_name.span.to(last.span()));
 
             let mut args = Vec::with_capacity(16);
             let mut redirections = Vec::with_capacity(16);
@@ -2303,6 +2484,7 @@ impl SyntaxTree {
                 arguments: args,
                 redirections,
                 envs: vec![],
+                span,
             }));
         }
 
@@ -3593,7 +3775,7 @@ mod tests {
         assert_eq!(elif.body.to_string(), "d");
         assert!(matches!(
             elif.else_part.as_deref(),
-            Some(ElsePart::Else(ElseClause { body })) if body.to_string() == "e"
+            Some(ElsePart::Else(ElseClause { body, .. })) if body.to_string() == "e"
         ));
     }
 
@@ -4174,5 +4356,98 @@ mod tests {
             assert_eq!(spanned(input, &assignment), input);
             assert_eq!(spanned(input, &assignment.value), value);
         }
+    }
+
+    /// The command at the start of `input`.
+    fn command(input: &str) -> Command<'_> {
+        let tok = crate::tokenizer::BufTokenizer::from_text(input);
+        SyntaxTree::new().command(&tok).expect(input)
+    }
+
+    #[test]
+    fn commands_span_from_their_first_word_to_their_last() {
+        for (input, expected) in [
+            ("echo a b; c", "echo a b"),
+            ("x=1 2>e cmd a >o; c", "x=1 2>e cmd a >o"),
+            ("x=1 >o; c", "x=1 >o"),
+            ("{ a; } >o 2>e; c", "{ a; } >o 2>e"),
+            ("(a; b)", "(a; b)"),
+            ("for i in a b; do c; done; d", "for i in a b; do c; done"),
+            ("for i do c; done", "for i do c; done"),
+            (
+                "case a in x) b;; (y|z) c; esac",
+                "case a in x) b;; (y|z) c; esac",
+            ),
+            ("if a; then b; fi", "if a; then b; fi"),
+            ("if a\nthen\n  b\nfi\nc", "if a\nthen\n  b\nfi"),
+            ("while a; do b; done", "while a; do b; done"),
+            ("until a; do b; done", "until a; do b; done"),
+            ("f() { a; } >o; g", "f() { a; } >o"),
+            ("f()\n(a)", "f()\n(a)"),
+        ] {
+            assert_eq!(spanned(input, &command(input)), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn the_parts_of_compound_commands_have_their_span() {
+        let input = "for name in a; do b; done";
+        let Command::Compound {
+            command: CompoundCommand::For(clause),
+            ..
+        } = command(input)
+        else {
+            panic!("{input}");
+        };
+        assert_eq!(&input[clause.name_span.range()], "name");
+
+        let input = "case a in x) b;; (y|z) c; esac";
+        let Command::Compound {
+            command: CompoundCommand::Case(clause),
+            ..
+        } = command(input)
+        else {
+            panic!("{input}");
+        };
+        let items: Vec<_> = clause
+            .items
+            .iter()
+            .map(|item| spanned(input, item))
+            .collect();
+        assert_eq!(items, ["x) b;;", "(y|z) c"]);
+
+        let input = "case a in x) ;; y) esac";
+        let Command::Compound {
+            command: CompoundCommand::Case(clause),
+            ..
+        } = command(input)
+        else {
+            panic!("{input}");
+        };
+        let items: Vec<_> = clause
+            .items
+            .iter()
+            .map(|item| spanned(input, item))
+            .collect();
+        assert_eq!(items, ["x) ;;", "y)"]);
+
+        let input = "if a; then b; elif c; then d; else e; fi";
+        let Command::Compound {
+            command: CompoundCommand::If(clause),
+            ..
+        } = command(input)
+        else {
+            panic!("{input}");
+        };
+        let elif = clause.else_part.as_deref().unwrap();
+        assert_eq!(spanned(input, elif), "elif c; then d; else e");
+        let ElsePart::Elif(ElifClause {
+            else_part: Some(other),
+            ..
+        }) = elif
+        else {
+            panic!("{elif:?}");
+        };
+        assert_eq!(spanned(input, other.as_ref()), "else e");
     }
 }
