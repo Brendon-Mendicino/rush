@@ -45,8 +45,6 @@ pub enum Origin {
     Eval,
     /// A dot script, `. file`.
     Dot(PathBuf),
-    /// The body of a function, as the shell keeps it (printed back).
-    Function(String),
     /// The action of a trap.
     Trap,
     /// A backquoted command substitution.
@@ -156,7 +154,6 @@ impl fmt::Display for Origin {
             Self::Script(path) | Self::Dot(path) => write!(f, "{}", path.display()),
             Self::CommandString => f.write_str("<command string>"),
             Self::Eval => f.write_str("<eval>"),
-            Self::Function(name) => write!(f, "<function {name}>"),
             Self::Trap => f.write_str("<trap>"),
             Self::Backquote => f.write_str("<backquote>"),
         }

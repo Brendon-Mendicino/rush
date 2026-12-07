@@ -17,6 +17,7 @@ mod diagnostic;
 mod error;
 mod executor;
 mod expansion;
+mod function;
 mod history;
 mod invocation;
 mod job;

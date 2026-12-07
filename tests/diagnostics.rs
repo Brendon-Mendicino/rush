@@ -253,8 +253,55 @@ fn eval_dot_scripts_and_functions_name_their_text() {
     assert!(err.contains(" --> <eval>:1:1\n"), "{err}");
     assert!(err.contains(" --> ./dotted:1:1\n"), "{err}");
     assert!(
-        err.contains(" --> <function f>:1:3\n  |\n1 | { nosuch3; }\n  |   ^^^^^^^\n"),
+        err.contains(" --> <command string>:3:7\n  |\n3 | f() { nosuch3; }\n  |       ^^^^^^^\n"),
         "{err}"
+    );
+}
+
+#[test]
+fn an_error_in_a_function_shows_where_it_was_written() {
+    let dir = test_dir("an_error_in_a_function_shows_where_it_was_written");
+    fs::write(
+        dir.join("script"),
+        ":\n:\nf() {\n  echo ${u?boom}\n}\n:\nf\n",
+    )
+    .unwrap();
+
+    let output = rush(&dir, &["script"]);
+
+    assert_eq!(
+        stderr(&output),
+        "error: u: boom
+ --> script:4:8
+  |
+4 |   echo ${u?boom}
+  |        ^^^^^^^^^
+"
+    );
+}
+
+#[test]
+fn a_function_of_a_dot_script_shows_its_file() {
+    let dir = test_dir("a_function_of_a_dot_script_shows_its_file");
+    fs::write(dir.join("lib"), "# a library\ng() { nosuch; }\n").unwrap();
+
+    let output = rush(&dir, &["-c", ". ./lib\ng"]);
+
+    assert!(
+        stderr(&output).contains(" --> ./lib:2:7\n  |\n2 | g() { nosuch; }\n  |       ^^^^^^\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_function_rewritten_by_an_alias_shows_the_text_as_written() {
+    let output = run_shell_normal("alias say=nosuch\nf() { say a; }\nf\n");
+
+    assert!(
+        stderr(&output).contains(" --> <stdin>:2:7\n  |\n2 | f() { say a; }\n  |       ^^^\n"),
+        "{}",
+        stderr(&output)
     );
 }
 

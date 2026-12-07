@@ -4,6 +4,7 @@ use crate::{
     diagnostic::Diagnostics,
     error::{Error, RedirectContext, RedirectError, Scope},
     expansion::{self, Host, Substitution},
+    function::Function,
     invocation::{Invocation, Source},
     job::{Job, JobBuilder, JobExit, JobTable},
     lines::Lines,
@@ -485,10 +486,10 @@ struct SimpleCommand {
     env_spans: Vec<Span>,
     /// The built-in the command name names, if any.
     builtin: Option<BuiltinDef>,
-    /// The source of the function the command name names, if any (never with
-    /// a `builtin`: §2.9.1 puts the functions between the special and the
-    /// regular built-ins).
-    function: Option<Rc<str>>,
+    /// The function the command name names, if any (never with a `builtin`:
+    /// §2.9.1 puts the functions between the special and the regular
+    /// built-ins).
+    function: Option<Rc<Function>>,
     /// Run by `command` (§2.9.1): no function was looked at and a special
     /// built-in has lost its special properties.
     plain: bool,
@@ -2125,8 +2126,8 @@ impl Executor {
         let words = iter::once(&cmd.program).chain(&cmd.arguments);
         self.trace(&cmd.envs, words);
 
-        if let Some(source) = &cmd.function {
-            return self.run_function(&cmd, source, state);
+        if let Some(function) = &cmd.function {
+            return self.run_function(&cmd, function, state);
         }
 
         match cmd.builtin {
@@ -2178,18 +2179,18 @@ impl Executor {
     fn run_function(
         &mut self,
         cmd: &SimpleCommand,
-        source: &Rc<str>,
+        function: &Function,
         state: PipelineState,
     ) -> CommandRun {
         if state.in_pipeline {
             return self.fork_child(SpawnType::Subshell, state, &cmd.redirections, |executor| {
-                executor.call_function(cmd, source)
+                executor.call_function(cmd, function)
             });
         }
 
         match RedirectGuard::open(&cmd.redirections, &mut self.shell) {
             Ok(guard) => {
-                let status = self.call_function(cmd, source);
+                let status = self.call_function(cmd, function);
                 drop(guard);
                 CommandRun::Done(status)
             }
@@ -2205,7 +2206,7 @@ impl Executor {
     /// set exported, both put back afterwards (like dash; a function that
     /// changes a prefix variable loses the change). The status is the last
     /// command's, or the `return`'s.
-    fn call_function(&mut self, cmd: &SimpleCommand, source: &Rc<str>) -> ExecStatus {
+    fn call_function(&mut self, cmd: &SimpleCommand, function: &Function) -> ExecStatus {
         let vars = cmd
             .envs
             .iter()
@@ -2216,7 +2217,12 @@ impl Executor {
         };
 
         let positional = mem::replace(&mut self.shell.positional, cmd.arguments.clone());
-        let status = self.run_scope(|executor| executor.run_text(source, &cmd.program));
+        // The body is run as it was parsed, its errors marked in the text it
+        // was written in.
+        let status = self.run_scope(|executor| {
+            let _running = executor.shell.diagnostics.enter(function.source());
+            executor.run_body(function.function())
+        });
         self.shell.positional = positional;
         self.shell.restore_vars(saved);
 
@@ -2260,39 +2266,35 @@ impl Executor {
         ExecStatus::Exited(code)
     }
 
-    /// Parse the text of a function body (printed back by `Display`) and run
-    /// it, without the dump of the syntax tree `execute_lines` does.
-    fn run_text(&mut self, text: &Rc<str>, name: &str) -> ExecStatus {
-        let lines = Lines::new(text);
-        let origin = Origin::Function(name.to_string());
-        let source = SourceText::new(origin, lines.id(), Rc::clone(text), 1);
-        let tokenizer = BufTokenizer::from_lines(lines);
-
-        match SyntaxTree::new().parse(&tokenizer) {
-            Ok(program) => {
-                let _running = self.shell.diagnostics.enter(&source);
-                self.program(&program)
-            }
-            // It parsed when it was defined: only a bug gets here.
-            Err(error) => self.handle(error.into(), false),
-        }
-    }
-
-    /// Define a function (§2.9.5): the source of its body is kept, a later
-    /// definition of the name replaces it. Inside a pipeline it is a no-op, like
-    /// an assignment: the definition would only live in the command's process.
+    /// Define a function (§2.9.5): its body is kept parsed, with the text it
+    /// is in (the one being run, which holds the definition), and a later
+    /// definition of the name replaces it. Inside a pipeline it is a no-op,
+    /// like an assignment: the definition would only live in the command's
+    /// process.
     fn define_function(
         &mut self,
         definition: &FunctionDefinition,
         in_pipeline: bool,
     ) -> ExecStatus {
-        if !in_pipeline {
-            let source = Rc::from(definition.body_text());
-            self.shell
-                .functions
-                .insert(definition.name.to_string(), source);
+        if in_pipeline {
+            return ExecStatus::SUCCESS;
         }
 
+        // A definition runs while its text is entered, and it parsed when it
+        // was read: only a bug fails here.
+        let function = self
+            .shell
+            .diagnostics
+            .source_of(definition.span)
+            .and_then(|source| Function::new(source, definition));
+        let Some(function) = function else {
+            let error = Error::from(ParseError::Unexpected(None)).at(definition.span, "");
+            return self.handle(error, false);
+        };
+
+        self.shell
+            .functions
+            .insert(definition.name.to_string(), Rc::new(function));
         ExecStatus::SUCCESS
     }
 
@@ -2535,18 +2537,45 @@ impl Executor {
             }
         };
 
-        let exec_status = match Waiter::new(&self.shell).wait(job) {
-            Ok(WaitResult::Completed(exit)) => exit.into(),
-            Ok(WaitResult::Stopped { job, sig_stop }) => {
-                self.job_stopped(job, sig_stop, pipeline.to_string())
+        let exec_status = self.wait_job(job, || pipeline.to_string());
+        self.pipeline_status(pipeline, exec_status)
+    }
+
+    /// Run a function's body, its compound command with its redirections, as
+    /// `run_pipeline` runs a pipeline of that one command: in the shell, or
+    /// forked and waited for when it is a subshell (`f() ( ... )`).
+    fn run_body(&mut self, definition: &FunctionDefinition) -> ExecStatus {
+        let state = PipelineState {
+            stdin: None,
+            stdout: Output::Inherit,
+            in_pipeline: false,
+            is_foreground: true,
+            pipeline_pgid: None,
+        };
+
+        match self.compound(&definition.body, &definition.redirections, state) {
+            CommandRun::Done(status) => {
+                Waiter::new(&self.shell).reclaim();
+                status
             }
+            CommandRun::Spawned(Spawned { pid, pgid, .. }) => {
+                let job = JobBuilder::new().build(pgid, pid);
+                self.wait_job(job, || definition.to_string_unterminated())
+            }
+        }
+    }
+
+    /// Wait for a foreground job: its status, or, when it stops, its entry in
+    /// the job table under `command`, its text.
+    fn wait_job(&mut self, job: Job, command: impl FnOnce() -> String) -> ExecStatus {
+        match Waiter::new(&self.shell).wait(job) {
+            Ok(WaitResult::Completed(exit)) => exit.into(),
+            Ok(WaitResult::Stopped { job, sig_stop }) => self.job_stopped(job, sig_stop, command()),
             Err(e) => {
                 self.shell.diagnostics.eprint(&Error::system("wait", &e));
                 ExecStatus::FAILURE
             }
-        };
-
-        self.pipeline_status(pipeline, exec_status)
+        }
     }
 
     /// The status of the pipeline from the one of its last command: negated

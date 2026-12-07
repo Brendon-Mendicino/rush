@@ -13,8 +13,9 @@ fn describes_each_kind_of_command() {
     assert_eq!(lines[2], "exit is a special shell builtin");
     assert_eq!(lines[3], "cd is a shell builtin");
     assert_eq!(lines[4], "f is a shell function");
-    assert!(lines[5].starts_with("sh is /"), "{}", lines[5]);
-    assert!(lines[5].ends_with("/sh"), "{}", lines[5]);
+    assert_eq!(lines[5], "f() { :; }");
+    assert!(lines[6].starts_with("sh is /"), "{}", lines[6]);
+    assert!(lines[6].ends_with("/sh"), "{}", lines[6]);
     assert_eq!(output.status.code(), Some(0));
 }
 
@@ -22,7 +23,24 @@ fn describes_each_kind_of_command() {
 fn a_special_built_in_wins_over_a_function_in_the_order() {
     let output = run_shell("cd() { :; }\ntype cd\n");
 
-    assert_eq!(stdout(&output), "cd is a shell function\n");
+    assert_eq!(stdout(&output), "cd is a shell function\ncd() { :; }\n");
+}
+
+#[test]
+fn a_function_is_shown_with_its_here_documents() {
+    let output = run_shell("f() {\n  cat <<E\nbody $x\nE\n} >/dev/null\ntype f\n");
+
+    assert_eq!(
+        stdout(&output),
+        "f is a shell function\nf() { cat <<E; } >/dev/null\nbody $x\nE\n"
+    );
+}
+
+#[test]
+fn command_v_gives_one_line_for_a_function() {
+    let output = run_shell("f() { :; }\ncommand -V f\n");
+
+    assert_eq!(stdout(&output), "f is a shell function\n");
 }
 
 #[test]

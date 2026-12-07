@@ -93,8 +93,8 @@ fn recursion_works() {
 }
 
 #[test]
-fn the_body_is_printed_back_faithfully() {
-    // The shell keeps the printed text of the body and parses it on each call.
+fn the_body_runs_as_written() {
+    // The body is kept parsed, from the text it was written in.
     let output = run_shell(
         "f() {\n  # comment\n  if true; then echo 'a $x' \"b $1\" \\\n    c; fi\n  for a in 1 'b c'; do echo $a; done\n  case $1 in a|b) echo ab;; esac\n  ! false && echo bang\n  y=${u:-def} z=$(echo hi); echo $y $z ${#y}\n  echo 'l1\nl2'\n  { echo nested; } 2>&1\n} </dev/null\nf a\n",
     );
@@ -103,6 +103,27 @@ fn the_body_is_printed_back_faithfully() {
         stdout(&output),
         "a $x b a c\n1\nb c\nab\nbang\ndef hi 3\nl1\nl2\nnested\n"
     );
+}
+
+#[test]
+fn a_here_document_after_the_body_works_on_each_call() {
+    let output = run_shell("f() { cat <<E; }\nbody $1\nE\nf a\nf b\n");
+
+    assert_eq!(stdout(&output), "body a\nbody b\n");
+}
+
+#[test]
+fn the_rest_of_the_definition_line_does_not_run_again() {
+    let output = run_shell("f() { echo in; }; echo after\nf\n");
+
+    assert_eq!(stdout(&output), "after\nin\n");
+}
+
+#[test]
+fn a_function_defined_by_a_call_keeps_its_body() {
+    let output = run_shell("f() { g() { echo new $1; }; echo old; }\nf\ng x\nf\ng y\n");
+
+    assert_eq!(stdout(&output), "old\nnew x\nold\nnew y\n");
 }
 
 // ---- redirections ----

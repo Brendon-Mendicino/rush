@@ -13,6 +13,7 @@ use std::{
 use crate::{
     diagnostic::Diagnostics,
     expansion::Ifs,
+    function::Function,
     history::History,
     nix::{self, Pid, SigHandler, Signal},
     syntax::{Parameter, Special},
@@ -192,12 +193,10 @@ pub struct Shell {
     hashed: BTreeMap<String, PathBuf>,
     /// The value `PATH` had when `hashed` was filled (`None`: unset).
     hashed_for: Option<String>,
-    /// The functions (§2.9.5), by name. The AST borrows from its input, so a
-    /// function keeps the source text of its body (the compound command and its
-    /// redirections, printed back by `Display`), parsed again on each call; the
-    /// `Rc` lets a call keep the text while the function body redefines or
-    /// unsets the function.
-    pub functions: BTreeMap<String, Rc<str>>,
+    /// The functions (§2.9.5), by name: their body parsed, with the text it
+    /// is in (`function::Function`). The `Rc` lets a call keep the body while
+    /// it redefines or unsets the function.
+    pub functions: BTreeMap<String, Rc<Function>>,
     /// `getopts`: how many characters of the argument `OPTIND` names it has
     /// already taken (`-abc` after `a`: 2); 0 at the start of an argument.
     pub getopts_offset: usize,

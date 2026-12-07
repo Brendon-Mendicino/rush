@@ -989,12 +989,26 @@ thread_local! {
 /// Run `print` and give what it printed, and the bodies of the here-documents in
 /// it, each with its delimiter line, in the order of their operators. A
 /// `Display` is one line, where a body can't go: the text is meant to be
-/// followed by a newline and these (see `FunctionDefinition::body_text`).
+/// followed by a newline and these (see [`with_here_bodies`]).
 fn collect_here_bodies(print: impl FnOnce() -> String) -> (String, String) {
     HERE_BODIES.with(|bodies| *bodies.borrow_mut() = Some(Vec::new()));
     let text = print();
     let bodies = HERE_BODIES.with(|bodies| bodies.borrow_mut().take().unwrap_or_default());
     (text, bodies.concat())
+}
+
+/// What `print` prints of some nodes, with the bodies of their
+/// here-documents: the line `print` gives, then, when there are any, a
+/// newline and the body of each with its delimiter, in the order of their
+/// operators (§2.7.4). It parses again as the same commands. `type` shows a
+/// function's body this way.
+pub fn with_here_bodies(print: impl FnOnce() -> String) -> String {
+    let (mut text, bodies) = collect_here_bodies(print);
+    if !bodies.is_empty() {
+        text.push('\n');
+        text.push_str(&bodies);
+    }
+    text
 }
 
 /// The fd is left out when it is the operator's default. A here-document is
@@ -1074,9 +1088,10 @@ impl fmt::Display for BraceGroup<'_> {
 }
 
 impl FunctionDefinition<'_> {
-    /// The body and its redirections, one line. A here-document in them is
-    /// only its operator, its body goes to the active `collect_here_bodies`.
-    fn to_string_unterminated(&self) -> String {
+    /// The body and its redirections, one line (what a job running the body
+    /// shows). A here-document in them is only its operator, its body goes to
+    /// the active `collect_here_bodies`.
+    pub fn to_string_unterminated(&self) -> String {
         let mut text = self.body.to_string();
         for redirect in &self.redirections {
             text.push_str(&format!(" {redirect}"));
@@ -1084,20 +1099,10 @@ impl FunctionDefinition<'_> {
         text
     }
 
-    /// The body and its redirections printed back: the text the shell keeps
-    /// for the function and parses again on each call (it parses as one
-    /// command, a compound command with its redirections).
-    ///
-    /// The here-documents of the body come after the text, on the lines after
-    /// its only line, in the order of their operators (§2.7.4): the text ends
-    /// with a newline then, and the body of each, then its delimiter.
+    /// The body and its redirections printed back, with the here-documents of
+    /// the body after its one line (`with_here_bodies`): what `type` shows.
     pub fn body_text(&self) -> String {
-        let (mut text, bodies) = collect_here_bodies(|| self.to_string_unterminated());
-        if !bodies.is_empty() {
-            text.push('\n');
-            text.push_str(&bodies);
-        }
-        text
+        with_here_bodies(|| self.to_string_unterminated())
     }
 }
 
@@ -4175,8 +4180,9 @@ mod tests {
             panic!("not a function");
         };
 
-        assert_eq!(definition.body_text(), "{ a; b & } >x 2>&1");
-        assert!(parses(&definition.body_text()));
+        let text = definition.body_text();
+        assert_eq!(text, "{ a; b & } >x 2>&1");
+        assert!(parses(&text));
     }
 
     /// The first command of `text`.
