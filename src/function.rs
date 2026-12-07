@@ -61,7 +61,10 @@ impl Function {
         let tokenizer = BufTokenizer::from_lines(lines);
         let fun_def = SyntaxTree::new().function_definition(&tokenizer)?;
 
+        // The same definition: the same name, over the same range of the same
+        // text (a span carries the text's id).
         debug_assert_eq!(definition.span, fun_def.span);
+        debug_assert_eq!(definition.name, fun_def.name);
 
         Some(Self { fun_def, source })
     }
@@ -81,6 +84,16 @@ impl Function {
     pub fn text(&self) -> String {
         self.fun_def.body_text()
     }
+}
+
+/// `Function::function` lends the `'static` definition for a shorter
+/// lifetime, which is sound only while the syntax tree is covariant in it (it
+/// holds `&'a str`s, `Vec`s, `Box`es...). This stops compiling if a node ever
+/// makes it invariant (a `Cell<&'a str>`, say): `function()` must then not be
+/// "fixed" by handing out the `'static` itself.
+#[allow(dead_code)]
+fn definition_is_covariant<'a>(definition: FunctionDefinition<'static>) -> FunctionDefinition<'a> {
+    definition
 }
 
 #[cfg(test)]
