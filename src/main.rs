@@ -18,6 +18,7 @@ mod error;
 mod executor;
 mod expansion;
 mod function;
+mod guard;
 mod history;
 mod invocation;
 mod job;
