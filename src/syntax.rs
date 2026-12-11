@@ -300,6 +300,8 @@ pub struct BraceGroup<'a> {
 pub struct FunctionDefinition<'a> {
     /// A valid name, not a reserved word, not a special built-in.
     pub name: &'a str,
+    /// Where the name is.
+    pub name_span: Span,
     pub body: CompoundCommand<'a>,
     pub redirections: Vec<Redirect<'a>>,
     /// From the name to the end of the body and its redirections.
@@ -2335,6 +2337,7 @@ impl SyntaxTree {
         let end = redirections.last().map_or(body.span(), Spanned::span);
         Some(FunctionDefinition {
             name,
+            name_span: at,
             body,
             redirections,
             span: at.to(end),

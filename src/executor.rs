@@ -1,10 +1,11 @@
 use crate::{
     alias,
     builtin::{self, Builtin, BuiltinDef, Kind, Status, lookup},
-    diagnostic::Diagnostics,
+    diagnostic::{Diagnostics, Frame},
     error::{Error, RedirectContext, RedirectError, Scope},
     expansion::{self, Host, Substitution},
     function::Function,
+    guard::DropGuard,
     invocation::{Invocation, Source},
     job::{Job, JobBuilder, JobExit, JobTable},
     lines::Lines,
@@ -34,6 +35,10 @@ use std::{
 
 const RED: &str = "\x1b[31m";
 const RESET: &str = "\x1b[0m";
+
+/// The executor inside a scope that the guard ends when it is dropped (a text
+/// being run, a function call): see [`Executor::enter_source`].
+type Scoped<'e> = DropGuard<&'e mut Executor, fn(&mut Executor)>;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TerminalState {
@@ -1845,6 +1850,21 @@ impl Executor {
         LoopGuard { executor: self }
     }
 
+    /// Run `source` while the returned guard lives: the marks of an error are
+    /// resolved against it ([`Diagnostics::push_source`]). The code inside runs
+    /// through the guard.
+    fn enter_source(&mut self, source: &Rc<SourceText>) -> Scoped<'_> {
+        self.shell.diagnostics.push_source(source);
+        DropGuard::new(self, |executor| executor.shell.diagnostics.pop_source())
+    }
+
+    /// Run a function call while the returned guard lives: an error inside it
+    /// gets its note ([`Diagnostics::push_call`]).
+    fn enter_call(&mut self, frame: Frame) -> Scoped<'_> {
+        self.shell.diagnostics.push_call(frame);
+        DropGuard::new(self, |executor| executor.shell.diagnostics.pop_call())
+    }
+
     /// Carry out `break n`/`continue n`: a jump, which goes up as the status
     /// until the `n`th loop takes it. Outside a loop it does nothing; a count
     /// past the enclosing loops is the outermost one.
@@ -2219,9 +2239,19 @@ impl Executor {
         let positional = mem::replace(&mut self.shell.positional, cmd.arguments.clone());
         // The body is run as it was parsed, its errors marked in the text it
         // was written in.
+        let definition = function.function();
+        let call_frame = Frame {
+            name: cmd.program.clone(),
+            name_span: definition.name_span,
+            definition: definition.span,
+            call_site: cmd.name_span,
+        };
+
         let status = self.run_scope(|executor| {
-            let _running = executor.shell.diagnostics.enter(function.source());
-            executor.run_body(function.function())
+            let mut executor = executor.enter_source(function.source());
+            // What the notes of an error in the body say it is inside of.
+            let mut executor = executor.enter_call(call_frame);
+            executor.run_body(definition)
         });
         self.shell.positional = positional;
         self.shell.restore_vars(saved);
@@ -2917,8 +2947,8 @@ impl Executor {
             eprintln!("=== COMMAND BEGIN ===");
         }
 
-        let _running = self.shell.diagnostics.enter(&source);
-        Ok(Some(self.program(&program)))
+        let mut executor = self.enter_source(&source);
+        Ok(Some(executor.program(&program)))
     }
 
     fn update(&mut self) -> Result<TerminalState, io::Error> {

@@ -165,6 +165,7 @@ Choices to confirm (status or behaviour unlike dash, or unlike bash):
 - [x] Alias substitution maps back to the text as written (`source::OffsetMap`, `SourceText::rewritten`): a snippet shows what the user typed
 - [x] The syntax tree dump only with `RUSH_DUMP_AST` set
 - [x] A function's errors show where it was written, not the body printed back (`<function f>:1:3` before): a function keeps its body parsed with the text it is in (`function::Function`, borrowing it for `'static` with one `unsafe` line), so a call parses nothing and its spans are those of the defining text; `type` prints the definition back
+- [x] Inside a function an error marks the function's name (`in this function`) and has a note per call, innermost first, like rustc's backtraces (`` `f` was called here `` with the call's snippet; at most 5, then `... and N more calls`): `Diagnostics::call`, `diagnostic::Frame`
 - [ ] `LINENO` (POSIX): the line tracking of the executor (`lines_read`, `SourceText::first_line`) is there to build it on; every node has its `span`, which `Lines::position` turns into a line (inside a function, the lines of the text it was defined in)
 - [ ] An arithmetic error marks the whole `$((...))`: the evaluator could give the position in the expression (only exact when nothing in it was expanded)
 - [ ] `join_continuations` joins `\`+newline lines before parsing, so the line numbers after a continuation inside one buffer are one less than the file's

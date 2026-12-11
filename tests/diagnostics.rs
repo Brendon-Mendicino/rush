@@ -128,6 +128,30 @@ fn command_not_found_marks_the_name() {
 }
 
 #[test]
+#[ignore = "not done yet: an empty line between two diagnostics"]
+fn errors_one_after_the_other_are_apart() {
+    // Like rustc's: an empty line between two diagnostics.
+    let err = stderr(&run_shell_normal("nosuch1\nnosuch2\n"));
+    assert!(
+        err.contains("1 | nosuch1\n  | ^^^^^^^\n\nerror: nosuch2: command not found\n"),
+        "{err}"
+    );
+
+    // Also after the notes of a call.
+    let err = stderr(&run_shell_normal("f() { nosuch; }\nf\nf\n"));
+    assert!(
+        err.contains("2 | f\n  | ^\n\nerror: nosuch: command not found\n"),
+        "{err}"
+    );
+
+    // The one-line errors of the POSIX mode stay one per line.
+    assert_eq!(
+        stderr(&run_shell("nosuch1\nnosuch2\n")),
+        "rush: nosuch1: command not found\nrush: nosuch2: command not found\n"
+    );
+}
+
+#[test]
 fn an_expansion_error_marks_the_expansion() {
     let output = run_shell_normal("echo \"a${u?boom}b\"\n");
 
@@ -253,7 +277,7 @@ fn eval_dot_scripts_and_functions_name_their_text() {
     assert!(err.contains(" --> <eval>:1:1\n"), "{err}");
     assert!(err.contains(" --> ./dotted:1:1\n"), "{err}");
     assert!(
-        err.contains(" --> <command string>:3:7\n  |\n3 | f() { nosuch3; }\n  |       ^^^^^^^\n"),
+        err.contains(" --> <command string>:3:7\n  |\n3 | f() { nosuch3; }\n  | -     ^^^^^^^\n"),
         "{err}"
     );
 }
@@ -274,8 +298,16 @@ fn an_error_in_a_function_shows_where_it_was_written() {
         "error: u: boom
  --> script:4:8
   |
+3 | f() {
+  | - in this function
 4 |   echo ${u?boom}
   |        ^^^^^^^^^
+  |
+note: `f` was called here
+ --> script:7:1
+  |
+7 | f
+  | ^
 "
     );
 }
@@ -288,10 +320,110 @@ fn a_function_of_a_dot_script_shows_its_file() {
     let output = rush(&dir, &["-c", ". ./lib\ng"]);
 
     assert!(
-        stderr(&output).contains(" --> ./lib:2:7\n  |\n2 | g() { nosuch; }\n  |       ^^^^^^\n"),
+        stderr(&output).contains(" --> ./lib:2:7\n  |\n2 | g() { nosuch; }\n  | -     ^^^^^^\n"),
         "{}",
         stderr(&output)
     );
+    // The call is in the text that called it.
+    assert!(
+        stderr(&output).contains("note: `g` was called here\n --> <command string>:2:1\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn each_call_gets_a_note_innermost_first() {
+    let dir = test_dir("each_call_gets_a_note_innermost_first");
+    fs::write(dir.join("script"), "f() {\n  nosuch\n}\ng() { f; }\ng\n").unwrap();
+
+    let output = rush(&dir, &["script"]);
+
+    assert_eq!(
+        stderr(&output),
+        "error: nosuch: command not found
+ --> script:2:3
+  |
+1 | f() {
+  | - in this function
+2 |   nosuch
+  |   ^^^^^^
+  |
+note: `f` was called here
+ --> script:4:7
+  |
+4 | g() { f; }
+  | -     ^
+  | |
+  | in this function
+note: `g` was called here
+ --> script:5:1
+  |
+5 | g
+  | ^
+"
+    );
+}
+
+#[test]
+fn an_error_in_another_text_still_gets_the_note() {
+    // The mark is in the `eval` string, not under the function's name.
+    let output = rush(
+        &test_dir("an_error_in_another_text_still_gets_the_note"),
+        &["-c", "f() { eval nosuch; }; f"],
+    );
+
+    assert_eq!(
+        stderr(&output),
+        "error: nosuch: command not found
+ --> <eval>:1:1
+  |
+1 | nosuch
+  | ^^^^^^
+  |
+note: `f` was called here
+ --> <command string>:1:23
+  |
+1 | f() { eval nosuch; }; f
+  |                       ^
+"
+    );
+}
+
+#[test]
+fn a_function_in_a_pipeline_gets_the_note() {
+    // A built-in's error, in the forked child of the pipeline.
+    let output = run_shell_normal("f() { cd /nope; }\nf | cat\n");
+
+    assert!(
+        stderr(&output)
+            .contains("1 | f() { cd /nope; }\n  | -     ^^^^^^^^\n  | |\n  | in this function\n"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("note: `f` was called here\n --> <stdin>:2:1\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_deep_recursion_gets_five_notes() {
+    let output =
+        run_shell_normal("f() { if [ $1 -gt 0 ]; then f $(($1 - 1)); else nosuch; fi; }\nf 8\n");
+    let err = stderr(&output);
+
+    // The call of `f 8` and eight recursive ones.
+    assert_eq!(err.matches("note: `f` was called here").count(), 5, "{err}");
+    assert!(err.ends_with("note: ... and 4 more calls\n"), "{err}");
+}
+
+#[test]
+fn posix_mode_has_no_notes() {
+    let output = run_shell("f() { nosuch; }\nf\n");
+
+    assert_eq!(stderr(&output), "rush: nosuch: command not found\n");
 }
 
 #[test]
@@ -299,7 +431,7 @@ fn a_function_rewritten_by_an_alias_shows_the_text_as_written() {
     let output = run_shell_normal("alias say=nosuch\nf() { say a; }\nf\n");
 
     assert!(
-        stderr(&output).contains(" --> <stdin>:2:7\n  |\n2 | f() { say a; }\n  |       ^^^\n"),
+        stderr(&output).contains(" --> <stdin>:2:7\n  |\n2 | f() { say a; }\n  | -     ^^^\n"),
         "{}",
         stderr(&output)
     );
