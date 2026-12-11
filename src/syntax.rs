@@ -464,7 +464,7 @@ pub struct Arithmetic<'a> {
 /// The parser: each rule of the grammar is a method (`program`, `word`...),
 /// given the tokenizer to read from. It backtracks by cloning the tokenizer;
 /// what its attempts find out about the input is kept here, in the parser,
-/// so a tree is made for one parse.
+/// so a tree is made for one parse: [`parse`](Self::parse) takes it.
 #[derive(Debug, Default)]
 pub struct SyntaxTree {
     /// What went wrong, for the error of `parse`: written by the few helpers
@@ -1369,8 +1369,9 @@ impl SyntaxTree {
     /// attempt counts, also a backtracked one, since each rule that fails at the
     /// end would have went on with more input. A `${...}` malformed before the
     /// end is a bad substitution, which wins (dash reports it at once, without
-    /// reading more).
-    pub fn parse<'a, T>(&self, tok: &T) -> Result<ThisProgram<'a>, ParseError>
+    /// reading more). It takes the parser: what its attempts noted is about
+    /// this input only.
+    pub fn parse<'a, T>(self, tok: &T) -> Result<ThisProgram<'a>, ParseError>
     where
         T: Tokenizer<'a>,
     {
@@ -1386,7 +1387,7 @@ impl SyntaxTree {
         // More input can only help when the parse failed at the end: a token
         // that no attempt could take stays wrong whatever follows it
         // (`if a; then fi`, although an attempt peeked at the end after `fi`).
-        let furthest = self.errors.borrow_mut().take_furthest();
+        let furthest = self.errors.into_inner().take_furthest();
         match furthest {
             Some(failure) if failure.kind == FailureKind::BadSubstitution => {
                 Err(ParseError::BadSubstitution(failure.span))
