@@ -8,6 +8,7 @@ use std::{cell::RefCell, fmt};
 
 use super::ReservedWord;
 use crate::{
+    guard::DropGuard,
     source::{Span, Spanned},
     tokenizer::{Mode, Token, TokenType},
 };
@@ -71,11 +72,9 @@ pub enum Expected {
 }
 
 /// A construct the parser is inside of while this lives (an `if`, a quote):
-/// what an input that ends too early leaves open ([`ParseErrors::enter`]).
-#[must_use]
-pub struct Opened<'p> {
-    errors: &'p RefCell<ParseErrors>,
-}
+/// what an input that ends too early leaves open ([`ParseErrors::enter`]). A
+/// guard over the cell, which takes the construct off the stack when dropped.
+pub type Opened<'p> = DropGuard<&'p RefCell<ParseErrors>, fn(&RefCell<ParseErrors>)>;
 
 impl ParseErrors {
     /// What a read of the tokenizer says about the input: where more is
@@ -135,7 +134,9 @@ impl ParseErrors {
     /// `if`, a quote): `what` it is, opened at `at`, until the guard drops.
     pub fn enter<'p>(errors: &'p RefCell<Self>, at: Span, what: &'static str) -> Opened<'p> {
         errors.borrow_mut().open.push((at, what));
-        Opened { errors }
+        DropGuard::new(errors, |errors| {
+            errors.borrow_mut().open.pop();
+        })
     }
 
     /// The furthest failure, taken out: the parse is over.
@@ -209,12 +210,6 @@ impl fmt::Display for Expected {
             Self::Word(word) => write!(f, "`{}`", word.text()),
             Self::Command => f.write_str("a command"),
         }
-    }
-}
-
-impl Drop for Opened<'_> {
-    fn drop(&mut self) {
-        self.errors.borrow_mut().open.pop();
     }
 }
 
