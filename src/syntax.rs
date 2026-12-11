@@ -7,8 +7,8 @@ use crate::builtin::{self, Kind};
 use crate::source::{SourceId, Span, Spanned};
 use crate::tokenizer::{Mode, Token, TokenType, Tokenizer, UnbufferedTokenizer};
 
-pub use errors::Failure;
-use errors::ParseErrors;
+pub use errors::{Failure, FailureKind};
+use errors::{Opened, ParseErrors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenKind {
@@ -467,8 +467,10 @@ pub struct Arithmetic<'a> {
 /// so a tree is made for one parse.
 #[derive(Debug, Default)]
 pub struct SyntaxTree {
-    /// What went wrong, for the error of `parse`.
-    errors: ParseErrors,
+    /// What went wrong, for the error of `parse`: written by the few helpers
+    /// below that read the tokenizer or note a failure, each borrow for one
+    /// statement, never across a rule.
+    errors: RefCell<ParseErrors>,
     /// The alias substitution this parse looks for (`alias::substitute`).
     aliases: Option<Aliases>,
 }
@@ -1378,20 +1380,21 @@ impl SyntaxTree {
 
         // Where the program stopped is a failure too: the furthest one wins.
         if let Some(token) = self.peek(tok) {
-            self.errors.note_failure(&token, None);
-        }
-        if let Some(at) = self.errors.bad_substitution() {
-            return Err(ParseError::BadSubstitution(Some(at)));
+            self.errors.borrow_mut().note_failure(&token, None);
         }
 
         // More input can only help when the parse failed at the end: a token
         // that no attempt could take stays wrong whatever follows it
         // (`if a; then fi`, although an attempt peeked at the end after `fi`).
-        let failure = self.errors.failure().map(Box::new);
-        if self.errors.reached_end() && failure.as_ref().is_none_or(|failure| failure.at_end) {
-            Err(ParseError::Incomplete(failure))
-        } else {
-            Err(ParseError::Unexpected(failure))
+        let furthest = self.errors.borrow_mut().take_furthest();
+        match furthest {
+            Some(failure) if failure.kind == FailureKind::BadSubstitution => {
+                Err(ParseError::BadSubstitution(failure.span))
+            }
+            Some(failure) if failure.kind == FailureKind::AtEnd => {
+                Err(ParseError::Incomplete(Some(Box::new(failure))))
+            }
+            failure => Err(ParseError::Unexpected(failure.map(Box::new))),
         }
     }
 
@@ -1408,7 +1411,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let and_open = self.next_if_type(&sub_tok, TokenType::Andopen)?;
-        let _open = self.errors.enter(and_open.span(), "`$(`");
+        let _open = self.enter(and_open.span(), "`$(`");
 
         let compound_list = self.compound_list(&sub_tok)?;
 
@@ -1817,7 +1820,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let open_round = self.next_if_type(&sub_tok, TokenType::OpenRound)?;
-        let _open = self.errors.enter(open_round.span(), "`(`");
+        let _open = self.enter(open_round.span(), "`(`");
 
         let compound_list = self.compound_list(&sub_tok)?;
 
@@ -1920,7 +1923,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let at = self.reserved_word(&sub_tok, ReservedWord::For)?;
-        let _open = self.errors.enter(at, "`for`");
+        let _open = self.enter(at, "`for`");
         let (name, name_span) = self.name(&sub_tok)?;
 
         // `linebreak in` only when an `in` follows: otherwise the newlines are
@@ -2025,7 +2028,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let at = self.reserved_word(&sub_tok, ReservedWord::Case)?;
-        let _open = self.errors.enter(at, "`case`");
+        let _open = self.enter(at, "`case`");
         let word = self.word(&sub_tok)?;
         self.linebreak(&sub_tok);
         self.r#in(&sub_tok)?;
@@ -2205,7 +2208,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let at = self.reserved_word(&sub_tok, ReservedWord::If)?;
-        let _open = self.errors.enter(at, "`if`");
+        let _open = self.enter(at, "`if`");
         let condition = self.compound_list(&sub_tok)?;
         self.reserved_word(&sub_tok, ReservedWord::Then)?;
         let body = self.compound_list(&sub_tok)?;
@@ -2275,7 +2278,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let at = self.reserved_word(&sub_tok, ReservedWord::While)?;
-        let _open = self.errors.enter(at, "`while`");
+        let _open = self.enter(at, "`while`");
         let condition = self.compound_list(&sub_tok)?;
         let (body, done) = self.do_group(&sub_tok)?;
 
@@ -2301,7 +2304,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let at = self.reserved_word(&sub_tok, ReservedWord::Until)?;
-        let _open = self.errors.enter(at, "`until`");
+        let _open = self.enter(at, "`until`");
         let condition = self.compound_list(&sub_tok)?;
         let (body, done) = self.do_group(&sub_tok)?;
 
@@ -2401,7 +2404,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let at = self.reserved_word(&sub_tok, ReservedWord::Lbrace)?;
-        let _open = self.errors.enter(at, "`{`");
+        let _open = self.enter(at, "`{`");
         let list = self.compound_list(&sub_tok)?;
         let close = self.reserved_word(&sub_tok, ReservedWord::Rbrace)?;
 
@@ -2428,7 +2431,7 @@ impl SyntaxTree {
         let sub_tok = tok.clone();
 
         let at = self.reserved_word(&sub_tok, ReservedWord::Do)?;
-        let _open = self.errors.enter(at, "`do`");
+        let _open = self.enter(at, "`do`");
         let body = self.compound_list(&sub_tok)?;
         let done = self.reserved_word(&sub_tok, ReservedWord::Done)?;
 
@@ -2551,6 +2554,7 @@ impl SyntaxTree {
         let Some(word) = self.word(&sub_tok).filter(|word| reserved(word).is_none()) else {
             if let Some(first) = &first {
                 self.errors
+                    .borrow_mut()
                     .note_failure(first, Some("a command".to_string()));
             }
             return None;
@@ -2848,11 +2852,11 @@ impl SyntaxTree {
         };
         let word = self.here_end(&sub_tok)?;
         let span = operator.span().to(word.span);
-        let _open = self.errors.enter(span, "here-document");
+        let _open = self.enter(span, "here-document");
         let (delimiter, quoted) = here_delimiter(&word);
         let Some(body) = sub_tok.here_body(&delimiter, strip_tabs) else {
             // The delimiter line is not there (yet).
-            self.errors.needs_more();
+            self.errors.borrow_mut().note_failure_at_end();
             return None;
         };
 
@@ -3068,7 +3072,7 @@ impl SyntaxTree {
             TokenType::Arith => WordPart::Arith(self.arithmetic(&sub_tok, Mode::Normal)?),
             TokenType::SQuote => {
                 let quote = self.next_token(&sub_tok)?;
-                let _open = self.errors.enter(quote.span(), "quote");
+                let _open = self.enter(quote.span(), "quote");
                 let (texts, close) = self.single_quoted(&sub_tok)?;
                 WordPart::SingleQuoted {
                     texts,
@@ -3077,7 +3081,7 @@ impl SyntaxTree {
             }
             TokenType::DQuote => {
                 let quote = self.next_token(&sub_tok)?;
-                let _open = self.errors.enter(quote.span(), "quote");
+                let _open = self.enter(quote.span(), "quote");
                 let (parts, close) = self.double_quoted(&sub_tok)?;
                 WordPart::DoubleQuoted {
                     parts,
@@ -3142,7 +3146,7 @@ impl SyntaxTree {
 
         let open = self.next_if_type_in(&sub_tok, mode, TokenType::ParamOpen)?;
         let open_span = open.span();
-        let _open = self.errors.enter(open_span, "`${`");
+        let _open = self.enter(open_span, "`${`");
         let length = self
             .next_if_type_in(&sub_tok, Mode::ParamName, TokenType::ParamHash)
             .is_some();
@@ -3152,10 +3156,10 @@ impl SyntaxTree {
             // A newline that ends the buffer is the end of the input too.
             let rest = sub_tok.clone();
             if self.next_if_type(&rest, TokenType::NewLine).is_some() && self.next_is_eof(&rest) {
-                self.errors.note_failure_at_end();
+                self.errors.borrow_mut().note_failure_at_end();
                 return None;
             }
-            self.errors.note_bad_substitution(open_span);
+            self.errors.borrow_mut().note_bad_substitution(open_span);
             None
         };
         let Some(name) = self.next_if_type_in(&sub_tok, Mode::ParamName, TokenType::ParamName)
@@ -3317,6 +3321,7 @@ impl SyntaxTree {
             _ => {
                 if let Some(first) = &first {
                     self.errors
+                        .borrow_mut()
                         .note_failure(first, Some(format!("`{}`", expected.text())));
                 }
                 return None;
@@ -3388,7 +3393,9 @@ impl SyntaxTree {
         T: Tokenizer<'a>,
     {
         let token = tok.next_token_in(mode);
-        self.errors.read(token.as_ref(), mode, tok.take_ran_out());
+        self.errors
+            .borrow_mut()
+            .read(token.as_ref(), mode, tok.take_ran_out());
         token
     }
 
@@ -3431,6 +3438,7 @@ impl SyntaxTree {
             Some(token) if token.t_type == t_type => self.next_token_in(tok, mode),
             Some(token) => {
                 self.errors
+                    .borrow_mut()
                     .note_failure(&token, t_type.describe().map(String::from));
                 None
             }
@@ -3443,6 +3451,13 @@ impl SyntaxTree {
         T: Tokenizer<'a>,
     {
         self.next_if_type_in(tok, Mode::Normal, t_type)
+    }
+
+    /// The parser starts to read a construct that something must close (an
+    /// `if`, a quote): `what` it is, opened at `at`, until the guard drops. A
+    /// failure at the end of the input meanwhile says it is left open.
+    fn enter(&self, at: Span, what: &'static str) -> Opened<'_> {
+        ParseErrors::enter(&self.errors, at, what)
     }
 
     /// The parser found `word`, the token of a word of one unquoted literal,

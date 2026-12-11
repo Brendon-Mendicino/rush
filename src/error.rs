@@ -52,7 +52,7 @@ use crate::{
     nix,
     shell::ReadonlyError,
     source::{SourceText, Span},
-    syntax::{Failure, ParseError},
+    syntax::{Failure, FailureKind, ParseError},
 };
 
 /// What an error is, as §2.8.1 sorts them.
@@ -516,7 +516,7 @@ impl<T> Context<T> for io::Result<T> {
 /// `then` ``. Only a few alternatives are listed: a long list says little.
 fn failure_label(failure: &Failure) -> String {
     let found = match failure.text.as_str() {
-        _ if failure.at_end => "the input ends here".to_string(),
+        _ if failure.kind == FailureKind::AtEnd => "the input ends here".to_string(),
         "\n" => "unexpected newline".to_string(),
         text => format!("unexpected `{text}`"),
     };
