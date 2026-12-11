@@ -4,8 +4,9 @@
 //! `&self`), so every attempt, also one that was backtracked, reports to the
 //! same place, and the tokenizer stays a lexer.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, fmt};
 
+use super::ReservedWord;
 use crate::{
     source::{Span, Spanned},
     tokenizer::{Mode, Token, TokenType},
@@ -33,9 +34,9 @@ pub struct Failure {
     pub span: Option<Span>,
     /// The token as written.
     pub text: String,
-    /// What the attempts looked for there (`` `then` ``, `` `)` ``), in the
-    /// order they did.
-    pub expected: Vec<String>,
+    /// What the attempts looked for there (`then`, `)`), in the order they
+    /// did.
+    pub expected: Vec<Expected>,
     /// At the end: the innermost construct still open there (its opening
     /// word or character, and what it is).
     pub open: Option<(Span, &'static str)>,
@@ -53,6 +54,20 @@ pub enum FailureKind {
     /// A `${...}` that is not a parameter expansion (`${}`, `${a b}`): its
     /// `${`. No other attempt can make it right; dash reports it at once.
     BadSubstitution,
+}
+
+/// What an attempt looked for where it failed: what the diagnostic says was
+/// expected there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expected {
+    /// An operator or a newline: only one that [`TokenType::describe`] names
+    /// ([`Expected::token`]).
+    Token(TokenType),
+    /// A reserved word (`then`, `fi`...).
+    Word(ReservedWord),
+    /// A command, which also covers the reserved words and the `(` that can
+    /// start one.
+    Command,
 }
 
 /// A construct the parser is inside of while this lives (an `if`, a quote):
@@ -78,7 +93,7 @@ impl ParseErrors {
 
     /// An attempt could not take `token`, where it looked for `expected` (when
     /// it is worth saying): kept when no attempt failed further.
-    pub fn note_failure(&mut self, token: &Token, expected: Option<String>) {
+    pub fn note_failure(&mut self, token: &Token, expected: Option<Expected>) {
         let at_end = token.t_type == TokenType::Eof;
         self.fail(Failure {
             kind: if at_end {
@@ -164,6 +179,39 @@ impl ParseErrors {
     }
 }
 
+impl Expected {
+    /// The token `t_type`, when it is worth naming (an operator, a newline;
+    /// not a word part).
+    pub fn token(t_type: TokenType) -> Option<Self> {
+        t_type.describe().map(|_| Self::Token(t_type))
+    }
+
+    /// It ends a construct (`then`, `fi`, `)`, `;;`...): worth naming next to
+    /// "a command" (`if a; b; fi` lacks its `then`).
+    pub fn closes(self) -> bool {
+        use ReservedWord::*;
+
+        match self {
+            Self::Word(word) => matches!(
+                word,
+                Then | Do | In | Fi | Done | Esac | Else | Elif | Rbrace
+            ),
+            Self::Token(t_type) => matches!(t_type, TokenType::CloseRound | TokenType::Dsemi),
+            Self::Command => false,
+        }
+    }
+}
+
+impl fmt::Display for Expected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Token(t_type) => f.write_str(t_type.describe().unwrap_or("a token")),
+            Self::Word(word) => write!(f, "`{}`", word.text()),
+            Self::Command => f.write_str("a command"),
+        }
+    }
+}
+
 impl Drop for Opened<'_> {
     fn drop(&mut self) {
         self.errors.borrow_mut().open.pop();
@@ -199,8 +247,31 @@ mod tests {
         Span::new(SourceId::NONE, start, start + 1)
     }
 
-    fn expected(what: &str) -> Option<String> {
-        Some(what.to_string())
+    fn then() -> Option<Expected> {
+        Some(Expected::Word(ReservedWord::Then))
+    }
+
+    fn command() -> Option<Expected> {
+        Some(Expected::Command)
+    }
+
+    #[test]
+    fn what_was_expected_reads_as_in_the_diagnostic() {
+        assert_eq!(Expected::Word(ReservedWord::Then).to_string(), "`then`");
+        assert_eq!(Expected::Token(TokenType::Dsemi).to_string(), "`;;`");
+        assert_eq!(Expected::Command.to_string(), "a command");
+
+        // Only the tokens worth naming.
+        assert_eq!(Expected::token(TokenType::Literal), None);
+        assert_eq!(
+            Expected::token(TokenType::CloseRound),
+            Some(Expected::Token(TokenType::CloseRound))
+        );
+
+        assert!(Expected::Word(ReservedWord::Fi).closes());
+        assert!(Expected::Token(TokenType::Dsemi).closes());
+        assert!(!Expected::Word(ReservedWord::If).closes());
+        assert!(!Expected::Command.closes());
     }
 
     #[test]
@@ -211,33 +282,36 @@ mod tests {
     #[test]
     fn a_further_failure_replaces_a_nearer_one() {
         let mut errors = ParseErrors::default();
-        errors.note_failure(&word("a", 0), expected("`then`"));
-        errors.note_failure(&word("fi", 5), expected("a command"));
-        errors.note_failure(&word("b", 2), expected("`fi`"));
+        errors.note_failure(&word("a", 0), then());
+        errors.note_failure(&word("fi", 5), command());
+        errors.note_failure(&word("b", 2), Some(Expected::Word(ReservedWord::Fi)));
 
         let failure = errors.take_furthest().unwrap();
         assert_eq!(failure.kind, FailureKind::Unexpected);
         assert_eq!(failure.text, "fi");
-        assert_eq!(failure.expected, ["a command"]);
+        assert_eq!(failure.expected, [Expected::Command]);
     }
 
     #[test]
     fn failures_at_the_same_place_add_what_they_expected() {
         let mut errors = ParseErrors::default();
-        errors.note_failure(&word("fi", 5), expected("`then`"));
-        errors.note_failure(&word("fi", 5), expected("a command"));
-        errors.note_failure(&word("fi", 5), expected("`then`"));
+        errors.note_failure(&word("fi", 5), then());
+        errors.note_failure(&word("fi", 5), command());
+        errors.note_failure(&word("fi", 5), then());
         errors.note_failure(&word("fi", 5), None);
 
         let failure = errors.take_furthest().unwrap();
-        assert_eq!(failure.expected, ["`then`", "a command"]);
+        assert_eq!(
+            failure.expected,
+            [Expected::Word(ReservedWord::Then), Expected::Command]
+        );
     }
 
     #[test]
     fn the_end_of_the_input_beats_an_unexpected_token() {
         let mut errors = ParseErrors::default();
         errors.note_failure_at_end();
-        errors.note_failure(&word("fi", 100), expected("`then`"));
+        errors.note_failure(&word("fi", 100), then());
 
         let failure = errors.take_furthest().unwrap();
         assert_eq!(failure.kind, FailureKind::AtEnd);
@@ -247,7 +321,7 @@ mod tests {
     #[test]
     fn an_eof_token_is_a_failure_at_the_end() {
         let mut errors = ParseErrors::default();
-        errors.note_failure(&eof(9), expected("`fi`"));
+        errors.note_failure(&eof(9), Some(Expected::Word(ReservedWord::Fi)));
 
         let failure = errors.take_furthest().unwrap();
         assert_eq!(failure.kind, FailureKind::AtEnd);
@@ -258,7 +332,7 @@ mod tests {
     fn a_bad_substitution_beats_everything() {
         let mut errors = ParseErrors::default();
         errors.note_bad_substitution(span(3));
-        errors.note_failure(&word("fi", 20), expected("`then`"));
+        errors.note_failure(&word("fi", 20), then());
         errors.note_failure_at_end();
 
         let failure = errors.take_furthest().unwrap();

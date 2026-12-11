@@ -52,7 +52,7 @@ use crate::{
     nix,
     shell::ReadonlyError,
     source::{SourceText, Span},
-    syntax::{Failure, FailureKind, ParseError},
+    syntax::{Expected, Failure, FailureKind, ParseError},
 };
 
 /// What an error is, as §2.8.1 sorts them.
@@ -521,34 +521,35 @@ fn failure_label(failure: &Failure) -> String {
         text => format!("unexpected `{text}`"),
     };
 
+    // What they say, once each: the reserved word `}` and the `}` of a
+    // `${...}` read the same.
+    let named = |keep: fn(&Expected) -> bool| {
+        let mut names: Vec<String> = Vec::new();
+        for expected in failure.expected.iter().filter(|expected| keep(expected)) {
+            let name = expected.to_string();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    };
+
     // A command covers the reserved words and `(` that can start one; what
     // ends a construct is worth naming next to it (`if a; b; fi` lacks its
     // `then`).
-    if failure
-        .expected
-        .iter()
-        .any(|expected| expected == "a command")
-    {
-        const CLOSERS: [&str; 11] = [
-            "`then`", "`do`", "`in`", "`fi`", "`done`", "`esac`", "`else`", "`elif`", "`}`", "`)`",
-            "`;;`",
-        ];
-        let closers: Vec<&str> = failure
-            .expected
-            .iter()
-            .map(String::as_str)
-            .filter(|expected| CLOSERS.contains(expected))
-            .collect();
+    if failure.expected.contains(&Expected::Command) {
+        let closers = named(|expected| expected.closes());
         return match closers.as_slice() {
             [] => format!("{found}, expected a command"),
             _ => format!("{found}, expected {} or a command", closers.join(", ")),
         };
     }
 
-    match failure.expected.as_slice() {
+    let expected = named(|_| true);
+    match expected.as_slice() {
         [] => found,
         [one] => format!("{found}, expected {one}"),
-        [first @ .., last] if failure.expected.len() <= 4 => {
+        [first @ .., last] if expected.len() <= 4 => {
             format!("{found}, expected one of {}, or {last}", first.join(", "))
         }
         _ => found,
@@ -655,6 +656,46 @@ mod tests {
         assert_eq!(error.to_string(), "missing: command not found");
         assert_eq!(Error::spawn("./missing", &not_found).status(), 127);
         assert_eq!(Error::spawn("./not-executable", &denied).status(), 126);
+    }
+
+    #[test]
+    fn a_label_names_what_was_expected_once() {
+        use crate::{syntax::ReservedWord, tokenizer::TokenType};
+
+        let failure = |text: &str, expected: Vec<Expected>| Failure {
+            kind: FailureKind::Unexpected,
+            span: None,
+            text: text.to_string(),
+            expected,
+            open: None,
+        };
+
+        // The reserved word `}` and the `}` of a `${...}` read the same.
+        let braces = failure(
+            "fi",
+            vec![
+                Expected::Word(ReservedWord::Rbrace),
+                Expected::Command,
+                Expected::Token(TokenType::CloseBrace),
+            ],
+        );
+        assert_eq!(
+            failure_label(&braces),
+            "unexpected `fi`, expected `}` or a command"
+        );
+
+        // Without a command, all of them (only a few: a long list says little).
+        let ops = failure(
+            "\n",
+            vec![
+                Expected::Token(TokenType::NewLine),
+                Expected::Word(ReservedWord::Do),
+            ],
+        );
+        assert_eq!(
+            failure_label(&ops),
+            "unexpected newline, expected one of a newline, or `do`"
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::builtin::{self, Kind};
 use crate::source::{SourceId, Span, Spanned};
 use crate::tokenizer::{Mode, Token, TokenType, Tokenizer, UnbufferedTokenizer};
 
-pub use errors::{Failure, FailureKind};
+pub use errors::{Expected, Failure, FailureKind};
 use errors::{Opened, ParseErrors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2545,27 +2545,17 @@ impl SyntaxTree {
     where
         T: Tokenizer<'a>,
     {
-        let sub_tok = tok.clone();
-
         // Rule 7a (and 1): a reserved word where a command starts is not a
         // WORD, so `then` ends the condition of an `if`. After a prefix it is
         // (rule 7b, `cmd_word`): `X=1 if` runs a command named `if`.
-        let first = self.peek(&sub_tok);
-        let Some(word) = self.word(&sub_tok).filter(|word| reserved(word).is_none()) else {
-            if let Some(first) = &first {
-                self.errors
-                    .borrow_mut()
-                    .note_failure(first, Some("a command".to_string()));
-            }
-            return None;
-        };
+        let word = self.expecting(tok, Mode::Normal, Some(Expected::Command), |tok| {
+            self.word(tok).filter(|word| reserved(word).is_none())
+        })?;
         // §2.3.1: a command name that is an alias is replaced (`alias::substitute`
         // rewrites the text and parses again).
         if let Some(name) = unquoted_literal_token(&word) {
             self.alias_word(name, true);
         }
-
-        tok.merge(sub_tok);
 
         Some(word)
     }
@@ -3313,24 +3303,10 @@ impl SyntaxTree {
     where
         T: Tokenizer<'a>,
     {
-        let sub_tok = tok.clone();
-
-        let first = self.peek(&sub_tok);
-        let span = match self.word(&sub_tok) {
-            Some(word) if reserved(&word) == Some(expected) => word.span,
-            _ => {
-                if let Some(first) = &first {
-                    self.errors
-                        .borrow_mut()
-                        .note_failure(first, Some(format!("`{}`", expected.text())));
-                }
-                return None;
-            }
-        };
-
-        tok.merge(sub_tok);
-
-        Some(span)
+        self.expecting(tok, Mode::Normal, Some(Expected::Word(expected)), |tok| {
+            let word = self.word(tok)?;
+            (reserved(&word) == Some(expected)).then_some(word.span)
+        })
     }
 
     /// The `ASSIGNMENT_WORD` terminal (rule 7b): a word whose first part is
@@ -3434,16 +3410,10 @@ impl SyntaxTree {
     where
         T: Tokenizer<'a>,
     {
-        match self.peek_in(tok, mode) {
-            Some(token) if token.t_type == t_type => self.next_token_in(tok, mode),
-            Some(token) => {
-                self.errors
-                    .borrow_mut()
-                    .note_failure(&token, t_type.describe().map(String::from));
-                None
-            }
-            None => None,
-        }
+        self.expecting(tok, mode, Expected::token(t_type), |tok| {
+            self.next_token_in(tok, mode)
+                .filter(|token| token.t_type == t_type)
+        })
     }
 
     fn next_if_type<'a, T>(&self, tok: &T, t_type: TokenType) -> Option<Token<'a>>
@@ -3451,6 +3421,33 @@ impl SyntaxTree {
         T: Tokenizer<'a>,
     {
         self.next_if_type_in(tok, Mode::Normal, t_type)
+    }
+
+    /// Run `attempt` on a copy of the tokenizer, taken when it succeeds. When
+    /// it fails, the attempt failed at its first token (read in `mode`), where
+    /// it looked for `what` (when it is worth saying).
+    fn expecting<'a, T, R>(
+        &self,
+        tok: &T,
+        mode: Mode,
+        what: Option<Expected>,
+        attempt: impl FnOnce(&T) -> Option<R>,
+    ) -> Option<R>
+    where
+        T: Tokenizer<'a>,
+    {
+        let first = self.peek_in(tok, mode);
+
+        let sub_tok = tok.clone();
+        let Some(found) = attempt(&sub_tok) else {
+            if let Some(first) = first {
+                self.errors.borrow_mut().note_failure(&first, what);
+            }
+            return None;
+        };
+
+        tok.merge(sub_tok);
+        Some(found)
     }
 
     /// The parser starts to read a construct that something must close (an
@@ -4292,7 +4289,7 @@ mod tests {
             panic!("not unexpected");
         };
         assert_eq!(failure.text, "fi");
-        assert!(failure.expected.contains(&"a command".to_string()));
+        assert!(failure.expected.contains(&Expected::Command));
 
         // At the end: the innermost construct still open.
         let ParseError::Incomplete(Some(failure)) = parse_error("if true; then (echo\n") else {
